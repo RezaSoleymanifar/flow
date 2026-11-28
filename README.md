@@ -83,6 +83,40 @@ Every item-step pair keeps its own Claude session, so its conversation history i
 holds the session pointers; retry, loop back, reject and jump all resume the target step's session. The reviewer is
 always a fresh session.
 
+## Planned: step profiles on the Claude Code surface
+
+Decided 2026-11-28: Flow builds on plain Claude Code (`claude -p`, Reza's subscription) plus the Agent SDK, not a third-party framework. Each workflow step gets a **profile**: one file that picks exactly which parts of the surface below that step runs with. Claude may propose profile edits; they land only with Reza's approval (bin/work).
+
+What Claude Code exposes, and how a step selects it:
+
+| Piece | Per-step switch |
+|---|---|
+| CLAUDE.md / standing context | working dir, `--append-system-prompt(-file)`, `--system-prompt` |
+| settings.json (model, env, defaults) | `--settings <file-or-json>`, `--model` |
+| Permissions (allow/deny, modes) | `--allowedTools`, `--disallowedTools`, `--permission-mode`, `--permission-prompts none` |
+| Hooks (SessionStart, UserPromptSubmit, Pre/PostToolUse, PermissionRequest, Stop, SubagentStop, PreCompact, SessionEnd) | inside `--settings` |
+| Skills, slash commands | working dir or `--add-dir` |
+| Subagents | `--agents <file-or-json>` |
+| MCP servers | `--mcp-config` (+ strict) |
+| Plugins | `--plugin-dir` |
+| Output styles | settings / `/output-style` |
+| Structured output | `--output-format json --json-schema` (result in `structured_output`) |
+| Streaming | `--output-format stream-json --include-partial-messages` |
+| Sessions | `--resume <id>`, `--continue` |
+| Sandbox (Bash files + network limits, Linux OK) | sandbox keys in `--settings` |
+| Budget / length | `--max-turns`, `--max-budget-usd` |
+| Agent SDK (Python/TS) | same options as a library; warm session, callbacks (`canUseTool`), streaming |
+
+Not `--bare`: it needs an API key, so it is off the subscription. Pass every piece explicitly instead.
+
+Most useful for Flow, to build first:
+1. `--json-schema` for every step's output, so gates read fields, never prose.
+2. Hooks: SessionStart injects the step's context; PreToolUse guards; Stop runs the step's done check.
+3. Approvals: outward/irreversible acts go to Reza as a text he answers "approve"/"approved" (one pending, 10-minute expiry), via a PermissionRequest hook or `--permission-prompt-tool`.
+4. Per-step permissions + sandbox, so a step can only touch what it needs.
+5. `--resume` for steps that continue one conversation; `--max-budget-usd` / `--max-turns` as hard caps.
+6. Agent SDK where a step needs a warm, streaming session (the G2 glasses client first).
+
 ## Safety
 
 Sessions run as a locked-down user (`setup.sh`) that cannot read your home folder or write anything except the item's
