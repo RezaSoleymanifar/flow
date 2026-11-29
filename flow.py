@@ -117,11 +117,42 @@ def workflow(name):
         raise ConfigError("workflow %r needs steps and a start step" % name)
     return wf
 
+def repo_path(p):
+    """A path in a profile or block key, relative to the workflow repo (the flows home); ~ is the running user's home."""
+    return os.path.normpath(os.path.join(HOME, os.path.expanduser(str(p))))
+
+def profile(name, blk):
+    """A shared step profile, profiles/<name>.yaml: the defaults a block names with `use:`."""
+    p = os.path.join(HOME, "profiles", str(name) + ".yaml")
+    if not os.path.exists(p): raise ConfigError("block %r uses no profile %r (profiles/%s.yaml)" % (blk, name, name))
+    prof = read_yaml(p)
+    if not isinstance(prof, dict): raise ConfigError("profile %r must be a mapping" % name)
+    if "use" in prof: raise ConfigError("profile %r names another profile; a profile cannot use one" % name)
+    return prof
+
+def resolve_context(ctx, name):
+    """context: {prompt: file, dirs: [...]} -> absolute paths that exist, or a ConfigError."""
+    if not isinstance(ctx, dict): raise ConfigError("block %r: context must be a mapping (prompt, dirs)" % name)
+    dirs = ctx.get("dirs") or []
+    if not isinstance(dirs, list): raise ConfigError("block %r: context.dirs must be a list" % name)
+    out = {"prompt": None, "dirs": []}
+    if ctx.get("prompt"):
+        out["prompt"] = repo_path(ctx["prompt"])
+        if not os.path.isfile(out["prompt"]): raise ConfigError("block %r: context prompt %s is missing" % (name, ctx["prompt"]))
+    for d in dirs:
+        out["dirs"].append(repo_path(d))
+        if not os.path.isdir(out["dirs"][-1]): raise ConfigError("block %r: context dir %s is missing" % (name, d))
+    return out
+
 def block(name):
     d = os.path.join(HOME, "blocks", str(name))
     if not os.path.exists(os.path.join(d, "block.yaml")): raise ConfigError("no block %r" % name)
     b = read_yaml(os.path.join(d, "block.yaml"))
+    if b.get("use"): b = dict(profile(b["use"], name), **b)   # keys written in the block override the profile, whole
     b["dir"] = d
+    if b.get("context") is not None: b["context"] = resolve_context(b["context"], name)
+    if b.get("done") is not None and not (isinstance(b["done"], str) and b["done"].strip()):
+        raise ConfigError("block %r: done must be a command (a string)" % name)
     p = os.path.join(d, b.get("prompt", "prompt.md"))
     if not os.path.exists(p): raise ConfigError("block %r has no prompt file" % name)
     with open(p) as f: b["prompt_text"] = f.read()
@@ -250,7 +281,7 @@ def usage_of(stdout):
     return {"in": (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0),
             "cached": u.get("cache_read_input_tokens") or 0, "out": u.get("output_tokens") or 0}
 
-def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=None):
+def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=None, context=None):
     """One headless turn. Returns (output_or_None, reason_or_None, session_id, cost)."""
     cmd = CLAUDE + ["-p", msg, "--output-format", "json", "--json-schema", json.dumps(schema),
                     "--permission-mode", "dontAsk", "--strict-mcp-config", "--tools", ",".join(tools)]
@@ -258,6 +289,8 @@ def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=Non
     if allowed: cmd += ["--allowedTools", ",".join(allowed)]
     if mcp: cmd += ["--mcp-config", json.dumps({"mcpServers": mcp})]
     if model: cmd += ["--model", model]
+    if context and context.get("prompt"): cmd += ["--append-system-prompt-file", context["prompt"]]   # profile context
+    for d in (context or {}).get("dirs") or (): cmd += ["--add-dir", d]
     if not tools and not mcp:        # a pure judge: no settings, hooks, project memory or tool preamble, and a bare
         cmd += ["--setting-sources", "", "--system-prompt", BARE_SYSTEM]; cwd = tempfile.gettempdir()   # system prompt
     cmd += ["--resume", session] if resume else ["--session-id", session]
@@ -292,6 +325,22 @@ def run_check(b, out, st, cwd):
     if p.returncode == 0: return None
     reason = "check failed: " + (p.stdout.strip() or p.stderr.strip()[-400:] or "no reason given")
     return FinalFail(reason) if p.returncode == 2 else reason   # exit 2: nothing a retry could fix
+
+def run_done(b, out, st, cwd):
+    """A block's done command (Stop-hook style) runs after the step's answer passes its format and check: in the
+    workflow repo, the answer and data on stdin, FLOW_WORK = the item's work folder. Nonzero = the step is not done;
+    its output is the reason the worker is told, and the step retries like any failed check."""
+    if not b.get("done"): return None
+    argv = shlex.split(b["done"])
+    if not os.path.isabs(argv[0]) and os.path.exists(repo_path(argv[0])): argv[0] = repo_path(argv[0])
+    try:
+        p = subprocess.run(argv, input=json.dumps({"out": out, "data": st["data"], "work": cwd}), capture_output=True,
+                           text=True, cwd=HOME, timeout=TIMEOUT, env=dict(os.environ, FLOW_WORK=cwd))
+    except subprocess.TimeoutExpired: event(st, "done_check", ok=False); return "not done: the done check timed out"
+    except OSError as e: raise ConfigError("done command could not run: %s" % e)
+    event(st, "done_check", ok=p.returncode == 0, code=p.returncode)
+    if p.returncode == 0: return None
+    return "not done: " + (p.stdout.strip()[-400:] or p.stderr.strip()[-400:] or "the done check exited %d" % p.returncode)
 
 def run_record(b, out, st, cwd):
     """A block's record script runs after a step passes, before routing. It is how a workflow writes facts
@@ -367,6 +416,7 @@ def step_of(wf, st):
 def judge(wf, st, step, b, cwd, out, reason):
     """Shared tail of every step: check, review, then retry / stuck / gate / route."""
     if reason is None: reason = run_check(b, out, st, cwd)
+    if reason is None: reason = run_done(b, out, st, cwd)
     if reason is None: reason = review(b, out, st, cwd)
     if reason:
         st["attempt"] += 1; st["reason"] = reason
@@ -427,7 +477,8 @@ def run_step(wf, st):
     st["status"] = "running"; save(st)
     sid = st["sessions"].get(st["step"])
     resuming = sid is not None
-    run = lambda s, r: claude(worker_msg(b, st, r), b["output"], s, r, b["tools"], b.get("mcp"), b.get("model"), cwd)
+    run = lambda s, r: claude(worker_msg(b, st, r), b["output"], s, r, b["tools"], b.get("mcp"), b.get("model"), cwd,
+                             b.get("context"))
     out, reason, got, cost = run(sid or str(uuid.uuid4()), resuming)
     if resuming and session_lost(reason):   # the session file is gone: start this step over in a fresh one
         event(st, "session_lost", session=sid); del st["sessions"][st["step"]]; resuming = False

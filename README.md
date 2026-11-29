@@ -83,6 +83,17 @@ Every item-step pair keeps its own Claude session, so its conversation history i
 holds the session pointers; retry, loop back, reject and jump all resume the target step's session. The reviewer is
 always a fresh session.
 
+## Step profiles (first slice, built)
+
+A block may name `use: <profile>`; the engine reads `profiles/<profile>.yaml` and the keys written in `block.yaml`
+override it, each key replaced whole. A missing key means off, so a block without `use:` runs exactly as before.
+Paths are relative to the workflow repo (the flows home). Three keys work so far:
+
+- `output`: the answer's JSON Schema, passed as `--json-schema`; the answer is read from `structured_output`.
+- `context: {prompt: file, dirs: [...]}`: `--append-system-prompt-file` and one `--add-dir` per folder. Missing files are config errors.
+- `done: <command>`: runs after the answer passes its format and check, before the reviewer, in the workflow repo,
+  with `{out, data, work}` on stdin and `FLOW_WORK` set to the item's work folder. Nonzero = not done: its output goes back to the worker and the step retries.
+
 ## Planned: step profiles on the Claude Code surface
 
 Decided 2026-11-28: Flow builds on plain Claude Code (`claude -p`, Reza's subscription) plus the Agent SDK, not a third-party framework. Each workflow step gets a **profile**: one file that picks exactly which parts of the surface below that step runs with. Claude may propose profile edits; they land only with Reza's approval (bin/work).
