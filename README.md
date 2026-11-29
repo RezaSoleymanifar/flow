@@ -187,3 +187,17 @@ python3 -m unittest discover -s tests                     # fake + contract
 FLOW_LIVE=1 FLOW_LIVE_SANDBOX=1 FLOW_CLAUDE="sudo -n -u flowagent /usr/local/bin/flow-claude" \
   FLOW_RECORD=tests/fixtures/recorded python3 -m unittest tests.test_live
 ```
+
+## Design decisions (Reza, Oct 2026)
+
+- Named Flow on 2026-10-19 (formerly local-agent-orchestrator): an engine, not a runtime. Dokima was the runtime.
+- Workflows are found like `.git`: each repo carries its own `flows/` folder; listing every active workflow is a
+  directory search, never a central registry. Workflows run on the box and on his PC (WSL); GitHub is the one source
+  of truth and every copy syncs to it.
+- Logging is structural, never left to a model. Steps are "fat" where mass parallel work fits, workflows "slim"
+  (find, apply, outreach stay separate, never one monolith).
+- Fan-in publishes each chunk's result to disk as it arrives, with no cap on late arrivals, so a run can stop any
+  time and continue from what is done.
+- Idea (2026-10-27): a test-first coding workflow: agree tests, write them, review them, then a worker codes until green.
+- Idea (2026-11-23): one MCP server on the box that runs Flow workflows headlessly as tools for his agents, with
+  guardrails, security, evals and scope locking designed in.
