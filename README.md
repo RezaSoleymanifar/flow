@@ -117,6 +117,34 @@ Most useful for Flow, to build first:
 5. `--resume` for steps that continue one conversation; `--max-budget-usd` / `--max-turns` as hard caps.
 6. Agent SDK where a step needs a warm, streaming session (the G2 glasses client first).
 
+### Profile format (approved by Reza 2026-11-28)
+
+Universal: nothing in a profile is tied to the box or to one repo; paths are relative to the workflow's repo. A profile extends `blocks/<name>/block.yaml`. A block may name an optional shared profile, `profiles/<name>.yaml`, with `use:`; keys written in the block override the profile. A missing key means off, so existing workflows run unchanged.
+
+```yaml
+use: voice              # optional shared profile (profiles/voice.yaml)
+output: {...}           # exists -> --json-schema
+tools: [Read, Bash]     # exists
+mcp: {...}              # exists
+model: haiku            # exists
+context:                # new -> --append-system-prompt-file, --add-dir
+  prompt: context.md
+  dirs: [~/life-os]
+hooks:                  # new -> generated --settings file
+  start: bin/inject-context     # SessionStart
+  before_tool: bin/guard        # PreToolUse
+  done: bin/done-check          # Stop
+permissions:            # new
+  allow: ["Bash(git status *)"]
+  deny:  ["Bash(rm *)"]
+  approve_by_text: [mail, spend, push]  # PermissionRequest -> text Reza; he replies "approve"/"approved"; one pending, 10 min expiry
+sandbox:                # new -> sandbox keys in --settings
+  write: [./]
+  network: [api.github.com]
+agents: agents.json     # new -> --agents
+limits: {turns: 20, budget_usd: 0.50, seconds: 600}   # --max-turns, --max-budget-usd, timeout
+```
+
 ## Safety
 
 Sessions run as a locked-down user (`setup.sh`) that cannot read your home folder or write anything except the item's
