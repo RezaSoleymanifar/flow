@@ -129,7 +129,7 @@ mcp: {...}              # exists
 model: haiku            # exists
 context:                # new -> --append-system-prompt-file, --add-dir
   prompt: context.md
-  dirs: [~/life-os]
+  dirs: [~/box]
 hooks:                  # new -> generated --settings file
   start: bin/inject-context     # SessionStart
   before_tool: bin/guard        # PreToolUse
