@@ -2,13 +2,13 @@
 
 Fixture tests always run. The CLI-flag test runs when a real `claude` is found (FLOW_REAL_CLAUDE or on PATH); it needs
 no login, so it runs on the box and catches a Claude Code update that renames or drops a flag the runner relies on."""
-import json, os, re, shutil, subprocess, sys, unittest
+import json, os, re, shutil, subprocess, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE)); sys.path.insert(0, HERE)
 os.environ.setdefault("FLOW_HOME", HERE)
 import flow  # noqa: E402
-from base import Base  # noqa: E402
+from base import Base, FAKE  # noqa: E402
 
 FIX = os.path.join(HERE, "fixtures")
 REAL = os.environ.get("FLOW_REAL_CLAUDE") or shutil.which("claude") or (
@@ -80,10 +80,14 @@ class RealCli(unittest.TestCase):
         def spy(cmd, **kw):
             captured.append(cmd); raise OSError("spy")
         flow.subprocess.run = spy
-        try: flow.claude("m", {"type": "object"}, "s", False, ["Read"], {"x": {}}, "sonnet")
+        try: flow.claude("m", {"type": "object"}, "s", False, ["Read"], {"x": {}}, "sonnet",
+                         context={"prompt": "/p.md", "dirs": ["/d"]})   # a step profile's context flags too
         finally: flow.subprocess.run = real_run
         flags = {a for a in captured[0] if a.startswith("-")}
-        missing = [f for f in flags if not re.search(r"(^|[\s,])%s\b" % re.escape(f), help_text)]
+        def listed(f):   # help lists some flags only as a pair: "--append-system-prompt[-file]"
+            if re.search(r"(^|[\s,])%s\b" % re.escape(f), help_text): return True
+            return f.endswith("-file") and ("%s[-file]" % f[:-5]) in help_text
+        missing = [f for f in flags if not listed(f)]
         self.assertEqual(missing, [], "the installed claude no longer has these flags")
         self.assertIn('"dontAsk"', help_text)                                  # the permission mode we pass
 
@@ -91,6 +95,17 @@ class RealCli(unittest.TestCase):
         p = subprocess.run([REAL, "-p", "x", "--output-format", "json", "--resume",
                             "22222222-2222-4222-8222-222222222222"], capture_output=True, text=True, cwd="/tmp")
         self.assertEqual(p.returncode, 1); self.assertTrue(flow.session_lost(p.stderr))
+
+    def test_real_cli_reads_the_profile_prompt_file_and_fails_like_the_fake_when_it_is_missing(self):
+        argv = ["-p", "x", "--output-format", "json", "--append-system-prompt-file", "/nonexistent/flow-profile.md"]
+        real = subprocess.run([REAL] + argv, capture_output=True, text=True, cwd="/tmp", timeout=60)
+        self.assertNotIn("unknown option", real.stderr + real.stdout)
+        self.assertIn("Append system prompt file not found: /nonexistent/flow-profile.md", real.stderr + real.stdout)
+        d = tempfile.mkdtemp()
+        try:
+            fake = subprocess.run([sys.executable, FAKE] + argv, capture_output=True, text=True, env=dict(os.environ, FAKE_DIR=d))
+        finally: shutil.rmtree(d)
+        self.assertIn("Append system prompt file not found: /nonexistent/flow-profile.md", fake.stderr)
 
 
 if __name__ == "__main__":

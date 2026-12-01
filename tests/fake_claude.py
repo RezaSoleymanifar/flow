@@ -7,6 +7,7 @@ Matched against Claude Code 2.1.286 (see tests/fixtures/ and test_contract.py):
   - --session-id that is not a UUID: stderr "Error: Invalid session ID. Must be a valid UUID.", exit 1
   - --session-id that is already in use: stderr "Error: Session ID <id> is already in use.", exit 1
   - an unknown option: stderr "error: unknown option '<flag>'", exit 1
+  - --append-system-prompt-file of a missing file: "Error: Append system prompt file not found: <path>" (2.1.332)
 Sessions are real files under $FAKE_DIR/sessions, holding each turn, so tests can check who saw what history.
 
 Answers come from $FAKE_DIR/script.json, a list consumed in order. An entry is the structured output to return, or:
@@ -20,7 +21,8 @@ import fcntl, json, os, re, sys, time, uuid
 
 D = os.environ["FAKE_DIR"]
 VALUE = {"-p", "--output-format", "--json-schema", "--permission-mode", "--tools", "--allowedTools", "--mcp-config",
-         "--model", "--resume", "--session-id", "--setting-sources", "--system-prompt"}
+         "--model", "--resume", "--session-id", "--setting-sources", "--system-prompt", "--append-system-prompt-file"}
+REPEAT = {"--add-dir"}          # may be given more than once; every value is kept
 BOOL = {"--strict-mcp-config"}
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -36,10 +38,15 @@ while i < len(a):
     if f in VALUE:
         if i + 1 >= len(a): fail("error: option '%s' argument missing" % f)
         args[f] = a[i + 1]; i += 2
+    elif f in REPEAT:
+        if i + 1 >= len(a): fail("error: option '%s' argument missing" % f)
+        args.setdefault(f, []).append(a[i + 1]); i += 2
     elif f in BOOL: args[f] = True; i += 1
     else: fail("error: unknown option '%s'" % f)
 if args.get("--output-format") != "json": fail("error: the runner must ask for --output-format json")
 if "--resume" in args and "--session-id" in args: fail("Error: --session-id cannot be used with --resume")
+if "--append-system-prompt-file" in args and not os.path.isfile(args["--append-system-prompt-file"]):
+    fail("Error: Append system prompt file not found: %s" % args["--append-system-prompt-file"])   # the real CLI's words
 sid = args.get("--resume") or args.get("--session-id")
 if sid is None: sid = str(uuid.uuid4())
 elif not UUID.match(sid): fail("Error: Invalid session ID. Must be a valid UUID.")
@@ -52,6 +59,7 @@ with open(os.path.join(D, "calls.jsonl"), "a") as log:
                           "tools": args.get("--tools"), "allowed": args.get("--allowedTools"), "model": args.get("--model"),
                           "mcp": args.get("--mcp-config"), "permission": args.get("--permission-mode"),
                           "schema": json.loads(args.get("--json-schema") or "null"), "cwd": os.getcwd(), "system": args.get("--system-prompt"),
+                          "append_file": args.get("--append-system-prompt-file"), "add_dirs": args.get("--add-dir"), "argv": a,
                           "history": len(history) if os.path.exists(spath) else None}) + "\n")
 
 
