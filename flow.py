@@ -9,6 +9,9 @@ pointers. Retry, loop back and jump are all the same move: point the item at a s
   flow add WORKFLOW [JSON|@FLAVOR] [--key K] [--step S]   new item (at the start step, or S); JSON, or a preset from
                                        FLOW_HOME/flavors.yaml ({workflow: {flavor: input}}), becomes data.input; --key dedupes
   flow tick [WORKFLOW]                 run every ready item until it ends, waits at a gate or gets stuck
+  flow run WORKFLOW [JSON]             add a run keyed by the minute, then tick that workflow (what a schedule calls)
+  flow schedule                        write each workflow's `schedule:` (5-field cron) into the crontab, one line per
+                                       workflow, in a block owned by this FLOW_HOME; other lines and homes are untouched
   flow report [WORKFLOW] [--since DATE]   items, Claude calls, cost, tokens (in, cached, out), retries, wait per step
   flow status [WORKFLOW]               one JSON line per item
   flow show ITEM                       one item's whole state (ITEM may be WORKFLOW/ID when ids collide)
@@ -21,6 +24,8 @@ pointers. Retry, loop back and jump are all the same move: point the item at a s
   flow new block NAME [--external WHO] [--check] [--record]   scaffold blocks/NAME (block.yaml, prompt.md, stubs)
   flow new workflow NAME BLOCK [BLOCK...]                      scaffold workflows/NAME.yaml as a straight chain
 
+A block with `review_view: <script>` decides what its reviewer sees ({"out","data"} in, {"item","answer"} out) and
+can skip the review when nothing in the answer needs one (empty output): review only the risky part of a batch.
 A block with no tools (a pure judge) runs with a bare system prompt, no settings or project memory, in a scratch
 folder: nothing but prompt.md and the item reaches the model.
 A block with `driver: <script>` is done by that script for zero tokens: item data in on stdin, the answer out as
@@ -30,6 +35,7 @@ A block with `external: <who>` (e.g. chrome, human) is not run by a Claude sessi
 "external" until `flow done` or `flow fail` brings the result. The result goes through the block's format,
 check and reviewer like any other answer.
 
+Before add, tick and run, flow syncs the engine's and FLOW_HOME's git repos with GitHub (FLOW_SYNC=0: off).
 Env: FLOW_HOME (default: ./flows or . of the folder you run it from, else this folder), FLOW_RUNS (item state, default FLOW_HOME/runs), FLOW_CLAUDE (command that
 runs claude, default "claude"; setup.sh points it at the sandboxed wrapper), FLOW_TIMEOUT (seconds per turn),
 FLOW_RECORD (folder: save every raw claude reply, to build test fixtures from real runs), FLOW_PARALLEL (items at once; default 2 per CPU core, max 32; 0 = no cap)
@@ -37,6 +43,12 @@ a block with `lane: <name>` runs one item at a time in that lane, oldest first).
 
 A route's `to` may be a list: the item forks, one child per branch, each with its own sessions.
 `each:` children get the element as data.input and the batch's input as data.batch.
+A step with `join: true` (no block) is the fan-in for the children of one fan-out or fork. Each child's result is
+written into ONE merged item the moment it arrives: data.<join step> = {parts: [arrived children's data], items:
+[their ids], missing: [siblings that got stuck]}. With `gate: true` the merge waits at the gate from the first
+arrival and can be approved any time, with whatever has arrived; without a gate it moves on once no sibling can
+still arrive. Nobody is too late: a child arriving after its merge was approved or moved on opens the next round
+(ID.STEP-2, -3, ...), so you can stop whenever and continue from what is already done.
 """
 import ast, fcntl, json, os, re, shlex, subprocess, sys, tempfile, threading, time, uuid
 
@@ -299,13 +311,34 @@ def run_record(b, out, st, cwd):
     event(st, "record", ok=p.returncode == 0, output=p.stdout.strip()[-400:])
     return None if p.returncode == 0 else "record failed: " + (p.stdout.strip() or p.stderr.strip()[-400:] or "no reason given")
 
+def review_view(b, out, st, cwd):
+    """A block's review_view script picks what the reviewer sees: {"out", "data"} in, {"item", "answer"} out.
+    An empty answer ({} or null) means nothing here needs a review, and the review is skipped. Returns (view, reason)."""
+    path = os.path.join(b["dir"], b["review_view"])
+    if not os.path.exists(path): raise ConfigError("review_view script %s is missing" % b["review_view"])
+    argv = [sys.executable, path] if path.endswith(".py") else [path]
+    try:
+        p = subprocess.run(argv, input=json.dumps({"out": out, "data": st["data"]}), capture_output=True, text=True, cwd=cwd, timeout=300)
+    except (subprocess.TimeoutExpired, OSError) as e: return None, "review_view failed: %s" % e
+    if p.returncode != 0: return None, "review_view failed: " + (p.stderr.strip()[-400:] or p.stdout.strip()[-400:] or "no reason given")
+    try: return json.loads(p.stdout or "null") or None, None
+    except ValueError: return None, "review_view gave no JSON: %s" % p.stdout[-300:]
+
+def compact(obj): return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))   # prompts: no whitespace tokens
+
 def review(b, out, st, cwd):
     if not b.get("review"): return None
     if b.get("review_when") and not evaluate(b["review_when"], out, st["data"]): return None   # not worth a reviewer
+    item, answer = st["data"], out
+    if b.get("review_view"):   # the block narrows the review to what matters, or skips it when nothing does
+        view, err = review_view(b, out, st, cwd)
+        if err: return err
+        if not view: event(st, "review_skipped"); return None
+        item, answer = view.get("item", item), view.get("answer", answer)
     msg = ("You are reviewing another agent's work. You did not do it. Judge it only against the rubric.\n\n"
            "## Rubric\n%s\n\n## The item\n%s\n\n## The answer to review\n%s\n\n"
            "Return pass (true or false) and notes. If it fails, the notes must say exactly what to fix."
-           % (b["review"], json.dumps(st["data"], indent=1, ensure_ascii=False), json.dumps(out, indent=1, ensure_ascii=False)))
+           % (b["review"], compact(item), compact(answer)))
     sid = str(uuid.uuid4())    # always a fresh session: the reviewer never shares history with the worker
     verdict, err, _, cost = claude(msg, REVIEW_SCHEMA, sid, False, model=b.get("review_model"), cwd=cwd)
     event(st, "review", session=sid, passed=bool(verdict and verdict["pass"]), cost=cost, seconds=LAST_SECONDS, tokens=LAST_TOKENS, error=err)
@@ -313,7 +346,7 @@ def review(b, out, st, cwd):
     return None if verdict["pass"] else "reviewer: " + verdict["notes"]
 
 def worker_msg(b, st, resuming):
-    data = json.dumps(st["data"], indent=1, ensure_ascii=False)
+    data = compact(st["data"])
     fb = st.get("feedback")
     if not resuming:
         m = "%s\n\n## The item\n%s\n" % (b["prompt_text"], data)
@@ -324,6 +357,7 @@ def worker_msg(b, st, resuming):
 
 def stop(st, reason):
     st.update(status="stuck", reason=reason); event(st, "stuck", reason=reason); save(st)
+    nudge_join(st)   # a stuck sibling must not leave the rest of its group waiting at a join
 
 def step_of(wf, st):
     step = wf["steps"].get(st["step"])
@@ -377,6 +411,14 @@ def run_driver(b, st, cwd):
     return out, None, True
 
 def run_step(wf, st):
+    step = wf["steps"].get(st["step"]) or {}
+    if step.get("join") and st.get("group"):   # a child put here by jump arrives like any other
+        return try_join(wf, st)
+    if step.get("join"):   # the merged item of a fan-in: its answer is the merge itself
+        out = st["data"].get(st["step"], {})
+        if step.get("gate"):
+            st["status"] = "waiting"; event(st, "gate"); save(st); return
+        return route(wf, st, out)
     step, b, cwd = step_of(wf, st)
     if b.get("driver"):   # a script does it; if it declines, the step falls through to its external owner
         st["status"] = "running"; save(st)
@@ -420,10 +462,11 @@ def route(wf, st, out):
                 if not isinstance(elems, list): return stop(st, "each: %s is not a list" % r["each"])
                 spawned = []
                 for i, el in enumerate(elems):
-                    el = json.loads(json.dumps(el))
+                    el = json.loads(json.dumps(el, default=lambda o: None))   # a null inside an element reads as Missing; it stays null
                     key = str(el.get("key")) if isinstance(el, dict) and el.get("key") not in (None, "") else "%s-%d" % (st["id"], i)
                     child = {"input": el, "batch": st["data"].get("input")}   # the batch's own input (flavor etc.) rides along
-                    if new_item(st["workflow"], el, key, r["to"], data=child): spawned.append(safe_id(key))
+                    grp = {"id": st["id"], "index": i}
+                    if new_item(st["workflow"], el, key, r["to"], data=child, group=grp): spawned.append(safe_id(key))
                 event(st, "fan_out", to=r["to"], items=spawned)
                 return finish(st, "done")
         except Exception as e:
@@ -432,24 +475,102 @@ def route(wf, st, out):
             kids = []
             for branch in r["to"]:
                 if branch not in wf["steps"]: return stop(st, "routes to unknown step %r" % branch)
-                kid = new_item(st["workflow"], None, "%s.%s" % (st["id"], branch), branch, data=st["data"])
+                kid = new_item(st["workflow"], None, "%s.%s" % (st["id"], branch), branch, data=st["data"],
+                               group={"id": st["id"], "index": r["to"].index(branch)})
                 if kid: kids.append(kid["id"])
             event(st, "fork", to=r["to"], items=kids)
             return finish(st, "done")
         if r.get("to") == "end": return finish(st, "done")
         if r.get("to") not in wf["steps"]: return stop(st, "routes to unknown step %r" % r.get("to"))
+        if (wf["steps"][r["to"]] or {}).get("join"):   # fan-in: park here, merge when the whole group has settled
+            if not st.get("group"): return stop(st, "reached join step %r but was not made by a fan-out or fork" % r["to"])
+            event(st, "route", to=r["to"])
+            st.update(step=r["to"], attempt=0, feedback=None, reason=None)
+            return try_join(wf, st)
         event(st, "route", to=r["to"])
         st.update(step=r["to"], status="ready", attempt=0, feedback=None, reason=None); save(st); return
     stop(st, "no route matched")
 
+def forget_sessions(st):
+    """A finished item resumes no conversation, so its judge sessions go (Reza 2026-12-02: one copy of everything).
+    Judges run in the temp dir, so Claude Code keeps them under <config>/projects/<temp dir as a slug>/; sessions of
+    steps that run in a real directory stay where they are."""
+    base = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects",
+                        re.sub(r"[^A-Za-z0-9]", "-", tempfile.gettempdir()))
+    for sid in (st.get("sessions") or {}).values():
+        try: os.remove(os.path.join(base, "%s.jsonl" % sid))
+        except (OSError, TypeError): pass
+
 def finish(st, status):
     st["status"] = status; event(st, status); save(st)
+    if status == "done": forget_sessions(st)
+    nudge_join(st)
+
+JOIN_LOCK = threading.RLock()
+_JL = threading.local()
+UNSETTLED = ("ready", "running", "waiting", "external")   # a sibling in one of these can still arrive
+OPEN = ("collecting", "waiting")                            # a merged item still taking arrivals
+
+class join_lock:
+    """Tick threads and a separate `flow approve` never touch a merge at the same time. Reentrant."""
+    def __enter__(self):
+        JOIN_LOCK.acquire(); n = getattr(_JL, "n", 0); _JL.n = n + 1
+        if n == 0:
+            os.makedirs(RUNS, exist_ok=True)
+            _JL.f = open(os.path.join(RUNS, ".joinlock"), "w"); fcntl.flock(_JL.f, fcntl.LOCK_EX)
+    def __exit__(self, *a):
+        _JL.n -= 1
+        if _JL.n == 0: fcntl.flock(_JL.f, fcntl.LOCK_UN); _JL.f.close()
+        JOIN_LOCK.release()
+
+def open_merge(wfname, gid, j):
+    """The newest merged item of this group at join j, if it is still taking arrivals; and how many rounds exist."""
+    ms = sorted((s for s in all_items(wfname) if s.get("join_of") == gid and s["step"] == j), key=lambda s: s.get("seq", 0))
+    return (ms[-1] if ms and ms[-1]["status"] in OPEN else None), len(ms)
+
+def settle(m):
+    """Refresh who is missing; once no sibling can still arrive, an ungated merge moves on."""
+    sibs = [s for s in all_items(m["workflow"]) if (s.get("group") or {}).get("id") == m["join_of"]]
+    m["data"][m["step"]]["missing"] = [s["id"] for s in sibs if s["status"] == "stuck"]
+    if m["status"] == "collecting" and not any(s["status"] in UNSETTLED for s in sibs):
+        m["status"] = "ready"; event(m, "merge_complete")
+    save(m)
+
+def try_join(wf, st):
+    """A child arrived at a join: publish its result into the open merged item at once, opening a new round
+    when none is open (the last one was approved or already moved on). Nobody is ever too late."""
+    with join_lock():
+        gid, j = st["group"]["id"], st["step"]
+        m, rounds = open_merge(st["workflow"], gid, j)
+        if not m:
+            mid = safe_id("%s.%s" % (gid, j)) + ("-%d" % (rounds + 1) if rounds else "")
+            data = {"input": st["data"].get("batch", st["data"].get("input")), j: {"parts": [], "items": [], "missing": []}}
+            m = new_item(st["workflow"], None, mid, j, data=data)
+            if m is None: return stop(st, "merged item %s already exists but is not open" % mid)
+            m["join_of"] = gid; m["status"] = "waiting" if (wf["steps"][j] or {}).get("gate") else "collecting"
+        m["data"][j]["parts"].append(st["data"]); m["data"][j]["items"].append(st["id"])
+        event(m, "merged", child=st["id"])
+        # one copy (Reza 2026-12-02): the child's data now lives in the merged item; the child keeps only the pointer
+        st["data"] = {"merged_into": m["id"]}
+        event(st, "joined", into=m["id"]); st["status"] = "done"; save(st); forget_sessions(st)
+        settle(m)
+
+def nudge_join(st):
+    """An item of a group just stopped or ended: refresh its group's open merge (missing list, ready to move on)."""
+    g = st.get("group")
+    if not g: return
+    try:
+        with join_lock():
+            for m in all_items(st["workflow"]):
+                if m.get("join_of") == g["id"] and m["status"] in OPEN: settle(m)
+    except Exception as e:
+        event(st, "join_error", reason=str(e))
 
 
 # ---------- items ----------
 def safe_id(k): return "".join(c if c.isalnum() or c in "-_." else "_" for c in str(k))[:80].lstrip(".") or "item"
 
-def new_item(wfname, inp, key=None, step=None, data=None):
+def new_item(wfname, inp, key=None, step=None, data=None, group=None):
     wf = workflow(wfname)
     iid = safe_id(key) if key else time.strftime("%Y%m%d%H%M%S-") + uuid.uuid4().hex[:6]
     d = item_dir(wfname, iid)
@@ -458,12 +579,15 @@ def new_item(wfname, inp, key=None, step=None, data=None):
     st = {"id": iid, "workflow": wfname, "step": step or wf["start"], "status": "ready", "attempt": 0,
           "steps_taken": 0, "feedback": None, "reason": None, "data": json.loads(json.dumps(data)) if data else {"input": inp},
           "sessions": {}, "created": now(), "seq": time.time()}
+    if group: st["group"] = group   # which fan-out or fork made it, for a later join
     save(st); event(st, "added"); return st
 
 def recover(wf, st):
     """A 'running' item found by a tick that holds the lock was cut off mid-step (crash, reboot)."""
-    try: once = block(wf["steps"][st["step"]]["block"]).get("once")
-    except Exception: once = True   # unknown: be safe
+    if (wf["steps"].get(st["step"]) or {}).get("join"): once = False   # a merge has no outside effect
+    else:
+        try: once = block(wf["steps"][st["step"]]["block"]).get("once")
+        except Exception: once = True   # unknown: be safe
     if once:   # a step with real-world effects may have happened: never rerun it blind
         st.update(status="stuck", reason="cut off mid-step; check whether it already happened, then jump")
     else:
@@ -472,9 +596,15 @@ def recover(wf, st):
 
 def tick(wfname=None):
     os.makedirs(RUNS, exist_ok=True)
+    # A named tick touches only its own workflow: it shares the global lock and holds its workflow lock, so `tick apply`
+    # and `tick recruiters` run side by side. An unnamed tick touches everything and holds the global lock alone (Reza 2026-11-12).
     lock = open(os.path.join(RUNS, ".lock"), "w")
-    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try: fcntl.flock(lock, (fcntl.LOCK_SH if wfname else fcntl.LOCK_EX) | fcntl.LOCK_NB)
     except BlockingIOError: return {"skipped": "another tick is running"}
+    if wfname:
+        wlock = open(os.path.join(RUNS, ".lock-%s" % wfname), "w")
+        try: fcntl.flock(wlock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError: return {"skipped": "another %s tick is running" % wfname}
     wfs, moved, bad = {}, 0, []
     def wf_of(st):
         if st["workflow"] not in wfs: wfs[st["workflow"]] = workflow(st["workflow"])
@@ -509,18 +639,54 @@ def tick(wfname=None):
     return res
 
 
+# ---------- schedule ----------
+CRONTAB = shlex.split(os.environ.get("FLOW_CRONTAB") or "crontab")   # tests point this at a fake
+
+def schedule_lines():
+    """One crontab line per workflow that declares `schedule:`, carrying this home's FLOW_* settings."""
+    out, wd = [], os.path.join(HOME, "workflows")
+    env = [("FLOW_HOME", HOME)] + [(k, os.environ[k]) for k in ("FLOW_RUNS", "FLOW_CLAUDE", "FLOW_PARALLEL", "FLOW_TIMEOUT") if os.environ.get(k)]
+    env = " ".join("%s=%s" % (k, shlex.quote(v)) for k, v in env)
+    for f in sorted(os.listdir(wd)) if os.path.isdir(wd) else []:
+        if not f.endswith(".yaml"): continue
+        sch = workflow(f[:-5]).get("schedule")
+        if sch: out.append("%s %s %s %s run %s >> %s 2>&1" % (sch, env, shlex.quote(sys.executable), shlex.quote(os.path.realpath(__file__)),
+                                                             f[:-5], shlex.quote(os.path.join(RUNS, "cron.log"))))
+    return out
+
+def schedule_sync():
+    begin, end = "# flow: begin " + HOME, "# flow: end " + HOME
+    p = subprocess.run(CRONTAB + ["-l"], capture_output=True, text=True)
+    keep, inside = [], False
+    for l in (p.stdout if p.returncode == 0 else "").splitlines():
+        if l == begin: inside = True; continue
+        if l == end: inside = False; continue
+        if not inside: keep.append(l)
+    mine = schedule_lines()
+    if mine: keep += [begin, "# managed by `flow schedule`: edit schedule: in %s/workflows, then rerun it" % HOME] + mine + [end]
+    q = subprocess.run(CRONTAB + ["-"], input="\n".join(keep).strip("\n") + "\n", capture_output=True, text=True)
+    if q.returncode: die("crontab refused the update: " + (q.stderr.strip() or "no reason given"))
+    return mine
+
+
 # ---------- validate ----------
 def validate(name):
     try: wf = workflow(name)
     except Exception as e: return ["%s: %s" % (name, e)]
     errs, steps = [], wf["steps"]
+    sch = wf.get("schedule")
+    if sch is not None and (not isinstance(sch, str) or len(sch.split()) != 5 or "%" in sch):
+        errs.append("schedule must be a 5-field cron expression like \"52 6 * * *\", got %r" % (sch,))
     for s, cfg in steps.items():
         cfg = cfg or {}
-        try:
+        if cfg.get("join"):
+            if cfg.get("block"): errs.append("%s: a join step merges items and runs no block" % s)
+        else:
+          try:
             b = block(cfg.get("block"))
-            for k in ("check", "record", "driver"):
+            for k in ("check", "record", "driver", "review_view"):
                 if b.get(k) and not os.path.exists(os.path.join(b["dir"], b[k])): errs.append("%s: %s script %s is missing" % (s, k, b[k]))
-        except Exception as e: errs.append("%s: %s" % (s, e))
+          except Exception as e: errs.append("%s: %s" % (s, e))
         routes = cfg.get("routes", [])
         if not isinstance(routes, list): errs.append("%s: routes must be a list" % s); continue
         for r in routes:
@@ -634,11 +800,40 @@ def new(kind, name, rest):
     die("usage: flow new block|workflow NAME ...")
 
 
+
+# ---------- code sync ----------
+def _git(d, *a):
+    return subprocess.run(["git", "-C", d] + list(a), capture_output=True, text=True, timeout=120)
+
+def sync_code():
+    """GitHub is the one copy of the code. Before work runs, this machine refuses uncommitted edits, pushes its own
+    commits and pulls everyone else's, for the engine's repo and FLOW_HOME's. A repo with no upstream is left alone;
+    an unreachable GitHub only warns. If the engine itself was updated, flow restarts on the new code. FLOW_SYNC=0: off."""
+    if os.environ.get("FLOW_SYNC", "1") == "0": return
+    engine_top = _git(os.path.dirname(os.path.realpath(__file__)), "rev-parse", "--show-toplevel").stdout.strip()
+    restart = False
+    for top, scope in ((engine_top, engine_top), (_git(HOME, "rev-parse", "--show-toplevel").stdout.strip(), HOME)):
+        if not top or _git(top, "rev-parse", "--abbrev-ref", "@{u}").returncode: continue
+        dirty = _git(top, "status", "--porcelain", "--untracked-files=no", "--", os.path.abspath(scope)).stdout.strip()
+        if dirty: die("uncommitted changes in %s; commit them first (flow pushes them):\n%s" % (top, dirty))
+        if _git(top, "fetch", "-q").returncode:
+            print("flow: GitHub unreachable for %s; running on the local copy" % top, file=sys.stderr); continue
+        ahead, behind = map(int, _git(top, "rev-list", "--left-right", "--count", "HEAD...@{u}").stdout.split())
+        if ahead and behind: die("%s has diverged from GitHub (%d local, %d remote commits); merge first" % (top, ahead, behind))
+        if ahead and _git(top, "push", "-q").returncode: die("could not push %s to GitHub" % top)
+        if behind:
+            if _git(top, "merge", "-q", "--ff-only", "@{u}").returncode: die("could not update %s from GitHub" % top)
+            restart |= top == engine_top
+    if restart:
+        os.environ["FLOW_SYNC"] = "0"   # already synced; the restart only loads the new code
+        os.execv(sys.executable, [sys.executable, os.path.realpath(__file__)] + sys.argv[1:])
+
 # ---------- cli ----------
 def main(a):
     if not a or a[0] in ("-h", "--help", "help"): print(__doc__); return 0
     cmd, rest = a[0], a[1:]
     try:
+        if cmd in ("add", "tick", "run"): sync_code()   # work runs only on the code GitHub has
         if cmd == "add":
             opts = {}
             for o in ("--key", "--step"):
@@ -655,6 +850,19 @@ def main(a):
             key = opts.get("--key"); st = new_item(rest[0], inp, key, opts.get("--step"))
             print(json.dumps({"added": st["id"]} if st else {"exists": safe_id(key)})); return 0
         if cmd == "tick": print(json.dumps(tick(rest[0] if rest else None))); return 0
+        if cmd == "run":
+            if not rest: die("usage: flow run WORKFLOW [JSON]")
+            try: inp = json.loads(rest[1]) if len(rest) > 1 else {}
+            except ValueError: die("input is not valid JSON")
+            st = new_item(rest[0], inp, "%s-%s" % (rest[0], time.strftime("%Y%m%d-%H%M")))
+            res = tick(rest[0])
+            # the exit code is the scheduler's only signal (Reza 2026-12-02): a run whose items got stuck, or a tick that
+            # could not read its items, exits 1 so the box job alerts; an item waiting on Reza's approval is not a failure
+            stuck = sorted(s["id"] for s in all_items(rest[0]) if st and s["id"].startswith(st["id"]) and s["status"] == "stuck")
+            if stuck: res["stuck"] = stuck
+            print(json.dumps({"added": st["id"] if st else None, "tick": res})); return 1 if (stuck or res.get("unreadable")) else 0
+        if cmd == "schedule":
+            print(json.dumps({"scheduled": schedule_sync()}, indent=1)); return 0
         if cmd == "report":
             since = None
             if "--since" in rest:
@@ -672,7 +880,11 @@ def main(a):
             st = load(rest[0]); wf = workflow(st["workflow"])
             if cmd in ("approve", "reject") and st["status"] != "waiting":
                 die("%s is %s, not waiting at a gate" % (st["id"], st["status"]))
-            if cmd == "approve":
+            if cmd == "approve" and (wf["steps"].get(st["step"]) or {}).get("join"):
+                with join_lock():   # approve exactly what has arrived; later arrivals open the next round
+                    st = load("%s/%s" % (st["workflow"], st["id"]))
+                    event(st, "approved", items=st["data"][st["step"]]["items"]); route(wf, st, st["data"][st["step"]])
+            elif cmd == "approve":
                 event(st, "approved"); route(wf, st, st["data"][st["step"]])
             elif cmd == "reject":
                 note = " ".join(rest[1:]) or "rejected"

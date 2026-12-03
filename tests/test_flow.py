@@ -1,8 +1,11 @@
+import os
+import subprocess
+import unittest
 """Behavior and edge-case tests, run against the realistic fake claude. python3 -m unittest discover -s tests"""
 import fcntl, json, os, re, sys, time, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from base import Base, GOOD, PASS, SENT  # noqa: E402
+from base import Base, GOOD, PASS, SENT, REPLY  # noqa: E402
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 
@@ -13,8 +16,8 @@ class Routing(Base):
         st = self.state("i1")
         self.assertEqual((st["status"], st["step"]), ("done", "send"))
         self.assertEqual(st["data"]["draft"], GOOD)
-        self.assertIn('"name": "Sam"', self.calls()[0]["msg"])
-        self.assertIn('"intent": "reply"', self.calls()[2]["msg"])        # the next step sees earlier answers
+        self.assertIn('"name":"Sam"', self.calls()[0]["msg"])
+        self.assertIn('"intent":"reply"', self.calls()[2]["msg"])        # the next step sees earlier answers
 
     def test_condition_sends_to_another_branch(self):
         self.add(); self.script({"intent": "decline", "text": "no thanks"}, PASS, {}); self.tick()
@@ -156,7 +159,7 @@ class Sessions(Base):
     def test_resume_message_carries_feedback_and_current_data(self):
         self.add(); self.script({"intent": "reply", "text": "a - b"}, GOOD, PASS, SENT); self.tick()
         m = self.calls()[1]["msg"]
-        self.assertIn("no dashes allowed", m); self.assertIn('"name": "Sam"', m)
+        self.assertIn("no dashes allowed", m); self.assertIn('"name":"Sam"', m)
 
 
 class Failures(Base):
@@ -167,6 +170,24 @@ class Failures(Base):
     def test_check_failure_retries_with_its_reason(self):
         self.add(); self.script({"intent": "reply", "text": "hi - there"}, GOOD, PASS, SENT); self.tick()
         self.assertIn("no dashes allowed", self.calls()[1]["msg"])
+
+    def test_review_view_narrows_what_the_reviewer_sees_or_skips_it(self):
+        """A batch where only some answers are risky: the reviewer sees just those, and nothing when none are."""
+        d = os.path.join(self.home, "blocks", "draft")
+        with open(os.path.join(d, "block.yaml")) as f: cfg = json.load(f)
+        cfg["review_view"] = "view.py"
+        with open(os.path.join(d, "block.yaml"), "w") as f: json.dump(cfg, f)
+        with open(os.path.join(d, "view.py"), "w") as f:
+            f.write("import json,sys\nd=json.load(sys.stdin)\n"
+                    "print(json.dumps({'item': {'risky': d['out']['text']}, 'answer': {'intent': d['out']['intent']}}"
+                    " if d['out']['intent'] == 'decline' else {}))\n")
+        self.script(GOOD, SENT); self.add(key="safe"); self.tick()
+        self.assertEqual(self.state("safe")["status"], "done")
+        self.assertEqual(len(self.calls()), 2)                              # worker, send: no reviewer at all
+        self.assertEqual(len(self.events("review_skipped")), 1)
+        self.script({"intent": "decline", "text": "No thanks."}, PASS, {}); self.add(key="risky"); self.tick()
+        msg = self.calls()[3]["msg"]                                        # the reviewer's prompt
+        self.assertIn('{"risky":"No thanks."}', msg); self.assertNotIn("Sam", msg)   # the view, not the whole item
 
     def test_reviewer_failure_retries_with_its_notes(self):
         self.add(); self.script(GOOD, {"pass": False, "notes": "too blunt"}, GOOD, PASS, SENT); self.tick()
@@ -675,6 +696,23 @@ class External(Base):
         self.assertEqual(self.statuses("batch"), {"s1": "done", "ann": "done", "bob": "done"})
         self.assertEqual(self.state("bob")["data"]["input"], {"key": "bob", "name": "Bob"})
 
+    def test_fan_out_elements_may_hold_nulls(self):
+        """Real batches carry empty fields (no match, no value); they reach the child as null."""
+        self.block("src", {"output": {"type": "object"}, "external": "human"})
+        self.workflow("nulls", """
+            start: src
+            steps:
+              src:
+                block: src
+                routes: [{each: out.found, to: handle}]
+              handle:
+                block: archive
+                routes: [{to: end}]
+        """)
+        self.add({}, key="n1", wf="nulls"); self.tick()
+        self.flow("done", "n1", json.dumps({"found": [{"key": "a", "rule": None, "deep": {"x": None}}]}))
+        self.assertEqual(self.state("a")["data"]["input"], {"key": "a", "rule": None, "deep": {"x": None}})
+
     def test_external_step_can_be_gated_and_reviewed(self):
         self.block("draft-ext", {"output": {"type": "object"}, "external": "human", "review": "Must contain hello."})
         self.workflow("g", """
@@ -691,6 +729,31 @@ class External(Base):
         self.assertEqual(self.calls()[0]["tools"], "")                   # the reviewer ran, no tools
         self.flow("approve", "x"); self.assertEqual(self.state("x")["status"], "done")
 
+
+
+class SyncTest(unittest.TestCase):
+    """GitHub is the one copy: a run pulls what others pushed, pushes local commits, refuses uncommitted edits."""
+    def test_sync(self):
+        import shutil, tempfile
+        root = tempfile.mkdtemp(); remote, a, b = (os.path.join(root, x) for x in ("remote.git", "a", "b"))
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        git = lambda d, *x: subprocess.run(["git", "-C", d] + list(x), env=env, check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", remote], check=True)
+        subprocess.run(["git", "clone", "-q", remote, a], check=True)
+        os.makedirs(os.path.join(a, "workflows")); open(os.path.join(a, "workflows", ".keep"), "w").close()
+        shutil.copy(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "flow.py"), a)
+        open(os.path.join(a, ".gitignore"), "w").write("runs/\n")
+        git(a, "add", "-A"); git(a, "commit", "-qm", "init"); git(a, "push", "-q", "origin", "main")
+        subprocess.run(["git", "clone", "-q", remote, b], check=True)
+        tick = lambda d: subprocess.run([sys.executable, os.path.join(d, "flow.py"), "tick"], env=dict(env, FLOW_HOME=d, FLOW_SYNC="1"),
+                                        capture_output=True, text=True)
+        open(os.path.join(a, "note"), "w").write("1"); git(a, "add", "note"); git(a, "commit", "-qm", "n"); git(a, "push", "-q")
+        self.assertEqual(tick(b).returncode, 0); self.assertEqual(git(b, "rev-parse", "HEAD"), git(a, "rev-parse", "HEAD"))   # pulled
+        open(os.path.join(b, "note"), "w").write("2")
+        r = tick(b); self.assertNotEqual(r.returncode, 0); self.assertIn("uncommitted", r.stdout + r.stderr)                 # refused
+        git(b, "commit", "-qam", "m"); self.assertEqual(tick(b).returncode, 0)
+        self.assertEqual(git(remote, "rev-parse", "main"), git(b, "rev-parse", "HEAD"))                                       # pushed
+        shutil.rmtree(root)
 
 if __name__ == "__main__":
     unittest.main()
@@ -746,3 +809,165 @@ class Drivers(Base):
     def test_validate_catches_a_missing_driver_script(self):
         self.driver("print('{}')"); os.remove(os.path.join(self.home, "blocks", "ship", "drive.py"))
         self.assertIn("driver script drive.py is missing", json.loads(self.run_flow("validate").stdout)["ship"][0])
+
+
+class Join(Base):
+    """Fan-in: each child's result is published into one merged item the moment it arrives; a gated merge can be
+    approved any time with what has arrived; later arrivals open the next round, so nothing is ever too late."""
+    FAN = """
+        start: search
+        steps:
+          search:
+            block: search
+            routes: [{each: out.found, to: handle}]
+          handle:
+            block: handle
+            HANDLE_GATE
+            routes: [{to: merge}]
+          merge:
+            join: true
+            MERGE_GATE
+            routes: [{to: end}]
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.block("search", {"output": {"type": "object", "required": ["found"], "properties": {"found": {"type": "array"}}},
+                              "external": "chrome"})
+        self.block("handle", {"output": {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}},
+                              "check": "check.py"},
+                   check="import json,sys\nd=json.load(sys.stdin)\n"
+                         "if d['data']['input']['name'] == 'Bad': print('bad one'); sys.exit(1)\n")
+
+    def fan(self, names, handle_gate=False, merge_gate=True):
+        self.workflow("fan", self.FAN.replace("HANDLE_GATE", "gate: true" if handle_gate else "")
+                                     .replace("MERGE_GATE", "gate: true" if merge_gate else ""))
+        self.add({"q": "x"}, key="s1", wf="fan"); self.tick()
+        self.flow("done", "s1", json.dumps({"found": [{"key": n.lower(), "name": n} for n in names]}))
+
+    def merge(self, iid="s1.merge"): return self.state(iid)["data"]["merge"]
+
+    def test_every_arrival_is_published_into_one_merge_approved_once(self):
+        self.fan(["Ann", "Bob"]); self.script({"n": 1}, {"n": 2}); self.tick()
+        self.assertEqual(self.statuses("fan"), {"s1": "done", "ann": "done", "bob": "done", "s1.merge": "waiting"})
+        m = self.merge()
+        self.assertEqual(m["items"], ["ann", "bob"]); self.assertEqual(m["missing"], [])
+        self.assertEqual([p["handle"]["n"] for p in m["parts"]], [1, 2])
+        self.assertEqual(self.state("s1.merge")["data"]["input"], {"q": "x"})   # the batch's own input rides along
+        self.assertEqual(len(self.events("merged")), 2)                         # one write per arrival
+        self.flow("approve", "s1.merge"); self.assertEqual(self.state("s1.merge")["status"], "done")
+
+    def test_a_joined_child_keeps_only_a_pointer(self):   # one copy (Reza 2026-12-02): its data lives in the merge
+        self.fan(["Ann", "Bob"]); self.script({"n": 1}, {"n": 2}); self.tick()
+        self.assertEqual(self.state("ann")["data"], {"merged_into": "s1.merge"})
+        self.assertEqual([p["handle"]["n"] for p in self.merge()["parts"]], [1, 2])
+
+    def test_finished_judge_sessions_are_deleted(self):
+        import importlib.util, tempfile, re as _re
+        cfg = tempfile.mkdtemp(); os.environ["CLAUDE_CONFIG_DIR"] = cfg
+        try:
+            spec = importlib.util.spec_from_file_location("flow_mod", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "flow.py"))
+            fm = importlib.util.module_from_spec(spec); spec.loader.exec_module(fm)
+            d = os.path.join(cfg, "projects", _re.sub(r"[^A-Za-z0-9]", "-", tempfile.gettempdir())); os.makedirs(d)
+            open(os.path.join(d, "sid-1.jsonl"), "w").close(); open(os.path.join(d, "other.jsonl"), "w").close()
+            fm.forget_sessions({"sessions": {"classify": "sid-1"}})
+            self.assertEqual(sorted(os.listdir(d)), ["other.jsonl"])
+        finally:
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+
+    def test_the_first_arrival_is_on_disk_before_its_siblings_finish(self):
+        self.fan(["Ann", "Bob"], handle_gate=True); self.script({"n": 1}, {"n": 2}); self.tick()
+        self.flow("approve", "ann")
+        self.assertEqual(self.state("s1.merge")["status"], "waiting"); self.assertEqual(self.merge()["items"], ["ann"])
+        self.flow("approve", "bob"); self.assertEqual(self.merge()["items"], ["ann", "bob"])
+
+    def test_a_partial_merge_can_be_approved_and_a_later_arrival_opens_the_next_round(self):
+        self.fan(["Ann", "Bob"], handle_gate=True); self.script({"n": 1}, {"n": 2}); self.tick()
+        self.flow("approve", "ann"); self.flow("approve", "s1.merge")
+        self.assertEqual(self.state("s1.merge")["status"], "done")
+        self.flow("approve", "bob")
+        self.assertEqual(self.state("s1.merge-2")["status"], "waiting"); self.assertEqual(self.merge("s1.merge-2")["items"], ["bob"])
+        self.assertEqual(self.merge()["items"], ["ann"])                        # round one is untouched
+
+    def test_a_stuck_sibling_never_holds_the_group_and_is_named_missing(self):
+        self.fan(["Ann", "Bad"]); self.script({"n": 1}, {"n": 0}, {"n": 0}, {"n": 0}); self.tick()
+        self.assertEqual(self.state("bad")["status"], "stuck")
+        self.assertEqual(self.merge()["items"], ["ann"]); self.assertEqual(self.merge()["missing"], ["bad"])
+
+    def test_a_fixed_stuck_child_joins_the_open_merge_if_not_yet_approved(self):
+        self.fan(["Ann", "Bad"]); self.script({"n": 1}, {"n": 0}, {"n": 0}, {"n": 0}); self.tick()
+        self.flow("jump", "bad", "merge"); self.tick()
+        self.assertEqual(self.merge()["items"], ["ann", "bad"]); self.assertEqual(self.merge()["missing"], [])
+        self.assertNotIn("s1.merge-2", self.statuses("fan"))
+
+    def test_without_a_gate_the_merge_moves_on_once_no_sibling_can_still_arrive(self):
+        self.fan(["Ann", "Bob"], handle_gate=True, merge_gate=False); self.script({"n": 1}, {"n": 2}); self.tick()
+        self.flow("approve", "ann"); self.assertEqual(self.state("s1.merge")["status"], "collecting")
+        self.flow("approve", "bob"); self.tick()
+        self.assertEqual(self.state("s1.merge")["status"], "done"); self.assertEqual(self.merge()["items"], ["ann", "bob"])
+
+    def test_an_ungated_merge_does_not_wait_for_a_stuck_sibling(self):
+        self.fan(["Ann", "Bad"], merge_gate=False); self.script({"n": 1}, {"n": 0}, {"n": 0}, {"n": 0}); self.tick()
+        self.assertEqual(self.state("s1.merge")["status"], "done"); self.assertEqual(self.merge()["missing"], ["bad"])
+
+    def test_an_item_not_made_by_a_fan_out_cannot_reach_a_join(self):
+        self.workflow("solo", """
+            start: handle
+            steps:
+              handle:
+                block: archive
+                routes: [{to: merge}]
+              merge:
+                join: true
+                routes: [{to: end}]
+        """)
+        self.add({"name": "Ann"}, key="a", wf="solo"); self.script({}); self.tick()
+        self.assertEqual(self.state("a")["status"], "stuck"); self.assertIn("not made by a fan-out", self.state("a")["reason"])
+
+    def test_validate_refuses_a_block_on_a_join_step_and_accepts_a_plain_join(self):
+        self.fan(["Ann"])
+        self.assertEqual(json.loads(self.run_flow("validate", "fan").stdout)["fan"], [])
+        self.workflow("fan", self.FAN.replace("HANDLE_GATE", "").replace("join: true", "join: true\n            block: archive")
+                                     .replace("MERGE_GATE", ""))
+        self.assertIn("runs no block", json.loads(self.run_flow("validate", "fan").stdout)["fan"][0])
+
+
+class Schedule(Base):
+    """A workflow declares `schedule:`; `flow schedule` owns one crontab block per FLOW_HOME; cron calls `flow run`."""
+    def setUp(self):
+        super().setUp()
+        fake = os.path.join(self.fake, "crontab.py")
+        with open(fake, "w") as f:
+            f.write("import sys,os\np=os.path.join(os.environ['FAKE_DIR'],'crontab.txt')\n"
+                    "if sys.argv[1]=='-l':\n    sys.exit(1) if not os.path.exists(p) else sys.stdout.write(open(p).read())\n"
+                    "else: open(p,'w').write(sys.stdin.read())\n")
+        self.env["FLOW_CRONTAB"] = "%s %s" % (sys.executable, fake)
+        with open(os.path.join(self.fake, "crontab.txt"), "w") as f: f.write("PATH=/usr/bin\n15 4 * * * other-job\n")
+
+    def cron(self):
+        with open(os.path.join(self.fake, "crontab.txt")) as f: return f.read()
+
+    def test_schedule_writes_one_line_per_scheduled_workflow_and_keeps_other_lines(self):
+        self.workflow("reply", REPLY + "schedule: \"52 6 * * *\"\n")
+        self.flow("schedule"); c = self.cron()
+        self.assertIn("15 4 * * * other-job", c)
+        line = [l for l in c.splitlines() if l.startswith("52 6 * * *")][0]
+        self.assertIn("run reply", line); self.assertIn("FLOW_HOME=", line)
+        self.flow("schedule"); self.assertEqual(self.cron(), c)                       # idempotent
+        self.workflow("reply", REPLY); self.flow("schedule")                          # schedule removed: block gone
+        self.assertNotIn("run reply", self.cron()); self.assertIn("other-job", self.cron())
+
+    def test_run_adds_a_minute_keyed_item_and_ticks_it(self):
+        self.script(GOOD, PASS, SENT); out = json.loads(self.flow("run", "reply", json.dumps({"name": "Sam"})))
+        self.assertTrue(out["added"].startswith("reply-")); self.assertEqual(self.state(out["added"])["status"], "done")
+
+    def test_run_exits_1_when_its_item_gets_stuck(self):   # the scheduler alerts on the exit code (Reza 2026-12-02)
+        self.block("draft", {"output": {"type": "object"}, "check": "check.py"},
+                   check="print('on the do-not-contact list'); raise SystemExit(2)\n")
+        self.script({}, {}, {}); p = self.run_flow("run", "reply", json.dumps({"name": "Sam"}))
+        out = json.loads(p.stdout)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr); self.assertEqual(out["tick"]["stuck"], [out["added"]])
+
+    def test_validate_refuses_a_bad_schedule(self):
+        self.workflow("reply", REPLY + "schedule: \"every morning\"\n")
+        self.assertIn("5-field cron", json.loads(self.run_flow("validate", "reply").stdout)["reply"][0])

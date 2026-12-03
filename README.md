@@ -1,6 +1,6 @@
-# local-agent-orchestrator
+# flow
 
-A tiny local runner for workflows of headless Claude Code sessions. One Python file, no server, no database.
+A minimal agent graph engine: workflows of headless Claude Code sessions as a graph of blocks, with conditional routes, fan-out and fan-in, reviewers, retries and approval gates. One Python file, no server, no database.
 
 - **Block**: a reusable step in `blocks/<name>/`. `block.yaml` holds the answer format (JSON Schema), allowed tools,
   an optional check script, an optional reviewer rubric (`review:`, may `{{include}}` files; `review_when:` limits
@@ -30,6 +30,10 @@ in status `external` until `flow done ITEM JSON` or `flow fail ITEM REASON` brin
 through the same format check, check script and reviewer as a worker's answer. This is how a step that needs a
 logged-in browser or a person plugs into an otherwise headless workflow.
 
+A **review view** (`review_view: view.py` in block.yaml) picks what the reviewer sees: it gets the answer and the
+item data on stdin and prints `{item, answer}`, or nothing to skip the review. In a batch, it lets the reviewer read only
+the risky part (say, the decisions that delete something) with full context, instead of rereading the whole batch.
+
 A **driver** (`driver: connect.py` in block.yaml) is a script that does the step for zero tokens: the item's data
 in on stdin, the answer out as JSON, then the same format check, check script, reviewer and record as any
 answer. Exit 3 means "I can't handle this one" and the item falls back to the block's `external` owner (an agent
@@ -54,6 +58,23 @@ route then makes one item per element for the steps that follow, where paralleli
 gets its element as `data.input` and the batch's own input as `data.batch`, so a preset set on the batch is visible
 downstream (`when: data.batch.channel == "email"`).
 
+**Fan-in** closes a fan-out. A step with `join: true` and no block gathers the children of one `each:` fan-out
+(or one fork). Each child's result is written into ONE merged item the moment it arrives, so finished work is on
+disk at once: `data.<join step>` = `{parts, items, missing}` (arrived children's data, their ids, siblings that got
+stuck). With `gate: true` you can approve the merge any time, with whatever has arrived; without a gate it moves on
+once no sibling can still arrive. Nobody is too late: a child arriving after its merge was approved or moved on
+opens the next round (`ID.STEP-2`, `-3`, ...), so you can stop whenever and continue from what is already done.
+
+```yaml
+classify: {block: classify, routes: [{to: merge}]}     # many children, in parallel
+merge:    {join: true, gate: true, routes: [{to: apply}]}   # one item, one approval
+```
+
+**Schedules** live in the workflow file: `schedule: "52 6 * * *"` (5-field cron). `flow schedule` writes one
+crontab line per scheduled workflow into a block owned by that FLOW_HOME, carrying its FLOW_* settings; other lines
+and other homes are left alone, and removing `schedule:` then rerunning it removes the line. Each line calls
+`flow run WORKFLOW`, which adds a run keyed by the minute and ticks it.
+
 ## How a step runs
 
 worker turn → answer matches the format? → check script → fresh reviewer → pass: follow the routes, or wait at the
@@ -62,6 +83,68 @@ gate. Fail: retry in the same session with the reason. After `max_attempts` (def
 Every item-step pair keeps its own Claude session, so its conversation history is its own. The item's state file
 holds the session pointers; retry, loop back, reject and jump all resume the target step's session. The reviewer is
 always a fresh session.
+
+## Planned: step profiles on the Claude Code surface
+
+Decided 2026-11-28: Flow builds on plain Claude Code (`claude -p`, Reza's subscription) plus the Agent SDK, not a third-party framework. Each workflow step gets a **profile**: one file that picks exactly which parts of the surface below that step runs with. Claude may propose profile edits; they land only with Reza's approval (bin/work).
+
+What Claude Code exposes, and how a step selects it:
+
+| Piece | Per-step switch |
+|---|---|
+| CLAUDE.md / standing context | working dir, `--append-system-prompt(-file)`, `--system-prompt` |
+| settings.json (model, env, defaults) | `--settings <file-or-json>`, `--model` |
+| Permissions (allow/deny, modes) | `--allowedTools`, `--disallowedTools`, `--permission-mode`, `--permission-prompts none` |
+| Hooks (SessionStart, UserPromptSubmit, Pre/PostToolUse, PermissionRequest, Stop, SubagentStop, PreCompact, SessionEnd) | inside `--settings` |
+| Skills, slash commands | working dir or `--add-dir` |
+| Subagents | `--agents <file-or-json>` |
+| MCP servers | `--mcp-config` (+ strict) |
+| Plugins | `--plugin-dir` |
+| Output styles | settings / `/output-style` |
+| Structured output | `--output-format json --json-schema` (result in `structured_output`) |
+| Streaming | `--output-format stream-json --include-partial-messages` |
+| Sessions | `--resume <id>`, `--continue` |
+| Sandbox (Bash files + network limits, Linux OK) | sandbox keys in `--settings` |
+| Budget / length | `--max-turns`, `--max-budget-usd` |
+| Agent SDK (Python/TS) | same options as a library; warm session, callbacks (`canUseTool`), streaming |
+
+Not `--bare`: it needs an API key, so it is off the subscription. Pass every piece explicitly instead.
+
+Most useful for Flow, to build first:
+1. `--json-schema` for every step's output, so gates read fields, never prose.
+2. Hooks: SessionStart injects the step's context; PreToolUse guards; Stop runs the step's done check.
+3. Approvals: outward/irreversible acts go to Reza as a text he answers "approve"/"approved" (one pending, 10-minute expiry), via a PermissionRequest hook or `--permission-prompt-tool`.
+4. Per-step permissions + sandbox, so a step can only touch what it needs.
+5. `--resume` for steps that continue one conversation; `--max-budget-usd` / `--max-turns` as hard caps.
+6. Agent SDK where a step needs a warm, streaming session (the G2 glasses client first).
+
+### Profile format (approved by Reza 2026-11-28)
+
+Universal: nothing in a profile is tied to the box or to one repo; paths are relative to the workflow's repo. A profile extends `blocks/<name>/block.yaml`. A block may name an optional shared profile, `profiles/<name>.yaml`, with `use:`; keys written in the block override the profile. A missing key means off, so existing workflows run unchanged.
+
+```yaml
+use: voice              # optional shared profile (profiles/voice.yaml)
+output: {...}           # exists -> --json-schema
+tools: [Read, Bash]     # exists
+mcp: {...}              # exists
+model: haiku            # exists
+context:                # new -> --append-system-prompt-file, --add-dir
+  prompt: context.md
+  dirs: [~/box]
+hooks:                  # new -> generated --settings file
+  start: bin/inject-context     # SessionStart
+  before_tool: bin/guard        # PreToolUse
+  done: bin/done-check          # Stop
+permissions:            # new
+  allow: ["Bash(git status *)"]
+  deny:  ["Bash(rm *)"]
+  approve_by_text: [mail, spend, push]  # PermissionRequest -> text Reza; he replies "approve"/"approved"; one pending, 10 min expiry
+sandbox:                # new -> sandbox keys in --settings
+  write: [./]
+  network: [api.github.com]
+agents: agents.json     # new -> --agents
+limits: {turns: 20, budget_usd: 0.50, seconds: 600}   # --max-turns, --max-budget-usd, timeout
+```
 
 ## Safety
 
@@ -105,3 +188,17 @@ python3 -m unittest discover -s tests                     # fake + contract
 FLOW_LIVE=1 FLOW_LIVE_SANDBOX=1 FLOW_CLAUDE="sudo -n -u flowagent /usr/local/bin/flow-claude" \
   FLOW_RECORD=tests/fixtures/recorded python3 -m unittest tests.test_live
 ```
+
+## Design decisions (Reza, Oct 2026)
+
+- Named Flow on 2026-10-19 (formerly local-agent-orchestrator): an engine, not a runtime. Dokima was the runtime.
+- Workflows are found like `.git`: each repo carries its own `flows/` folder; listing every active workflow is a
+  directory search, never a central registry. Workflows run on the box and on his PC (WSL); GitHub is the one source
+  of truth and every copy syncs to it.
+- Logging is structural, never left to a model. Steps are "fat" where mass parallel work fits, workflows "slim"
+  (find, apply, outreach stay separate, never one monolith).
+- Fan-in publishes each chunk's result to disk as it arrives, with no cap on late arrivals, so a run can stop any
+  time and continue from what is done.
+- Idea (2026-10-27): a test-first coding workflow: agree tests, write them, review them, then a worker codes until green.
+- Idea (2026-11-23): one MCP server on the box that runs Flow workflows headlessly as tools for his agents, with
+  guardrails, security, evals and scope locking designed in.
