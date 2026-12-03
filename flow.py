@@ -17,6 +17,7 @@ pointers. Retry, loop back and jump are all the same move: point the item at a s
   flow approve ITEM                    pass a gate
   flow reject ITEM NOTE                send a gated item back to its step with your note
   flow jump ITEM STEP [NOTE]           move an item to any step (resumes that step's session if it has one)
+  flow cancel ITEM [NOTE]              stop an item for good (e.g. a gate superseded by a newer run); kept for history
   flow done ITEM JSON                  hand an external step its result (checked like a worker's answer)
   flow fail ITEM REASON                report that an external step could not be done
   flow validate [WORKFLOW]             check workflow files and the blocks they use
@@ -907,6 +908,13 @@ def main(a):
                 if st["status"] == "running": die("%s is running right now" % st["id"])
                 note = " ".join(rest[2:]) or None
                 event(st, "jump", to=rest[1]); st.update(step=rest[1], status="ready", attempt=0, reason=None, feedback=note); save(st)
+            print(json.dumps({k: st.get(k) for k in ("id", "step", "status")})); return 0
+        if cmd == "cancel":   # Reza 2026-12-03: a superseded gate is closed, not approved
+            if not rest: die("usage: flow cancel ITEM [NOTE]")
+            st = load(rest[0])
+            if st["status"] == "running": die("%s is running right now" % st["id"])
+            note = " ".join(rest[1:]) or "cancelled"
+            event(st, "cancelled", note=note); st.update(status="cancelled", reason=note); save(st)
             print(json.dumps({k: st.get(k) for k in ("id", "step", "status")})); return 0
         if cmd in ("done", "fail"):
             if len(rest) < 2: die("usage: flow %s ITEM %s" % (cmd, "JSON" if cmd == "done" else "REASON"))

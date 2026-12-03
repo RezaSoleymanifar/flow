@@ -28,5 +28,9 @@ class Catalog(unittest.TestCase):
             r = json.loads(subprocess.run([sys.executable, FLOW, "catalog"], capture_output=True, text=True, env=env).stdout)
             self.assertEqual(r["schedule"], "daily 06:52")
 
+class Cancel(unittest.TestCase):
+    def test_usage_is_listed(self):
+        self.assertIn("flow cancel ITEM", open(FLOW).read())
+
 if __name__ == "__main__":
     unittest.main()
