@@ -21,6 +21,8 @@ pointers. Retry, loop back and jump are all the same move: point the item at a s
   flow done ITEM JSON                  hand an external step its result (checked like a worker's answer)
   flow fail ITEM REASON                report that an external step could not be done
   flow validate [WORKFLOW]             check workflow files and the blocks they use
+  flow catalog                         every workflow in every flows home (FLOW_HOMES, or ~/*/flows and ~/*/flow):
+                                       one JSON line each: name, home, description, schedule, steps, valid, last run
   flow new block NAME [--external WHO] [--check] [--record]   scaffold blocks/NAME (block.yaml, prompt.md, stubs)
   flow new workflow NAME BLOCK [BLOCK...]                      scaffold workflows/NAME.yaml as a straight chain
 
@@ -639,6 +641,41 @@ def tick(wfname=None):
     return res
 
 
+
+# ---------- catalog ----------
+def catalog_homes():
+    """Every flows home: FLOW_HOMES (colon-separated), else ~/*/flows and ~/*/flow that hold a workflows folder."""
+    if os.environ.get("FLOW_HOMES"):
+        return [h for h in os.environ["FLOW_HOMES"].split(":") if h]
+    import glob
+    cands = sorted(set(glob.glob(os.path.expanduser("~/*/flows")) + glob.glob(os.path.expanduser("~/*/flow"))))
+    return [c for c in cands if os.path.isdir(os.path.join(c, "workflows"))]
+
+def catalog():
+    """One row per workflow file, read straight from disk (nothing stored, so nothing drifts)."""
+    rows = []
+    for home in catalog_homes():
+        wd, runs = os.path.join(home, "workflows"), os.path.join(home, "runs")
+        for f in sorted(os.listdir(wd)):
+            if not f.endswith(".yaml"): continue
+            name, path, row = f[:-5], os.path.join(wd, f), {}
+            try:
+                text = open(path).read(); wf = yaml.safe_load(text) or {}
+                first = next((l.lstrip("# ").strip() for l in text.splitlines() if l.startswith("#")), "")
+                problems = [k for k in ("start", "steps") if k not in wf] + ([] if first else ["description (first-line comment)"])
+                row = {"description": first, "schedule": wf.get("schedule"), "steps": len(wf.get("steps") or {}),
+                       "valid": not problems, "problems": problems}
+            except Exception as e:
+                row = {"valid": False, "problems": ["unreadable: %s" % type(e).__name__]}
+            last = None
+            d = os.path.join(runs, name)
+            for iid in os.listdir(d) if os.path.isdir(d) else []:
+                st = os.path.join(d, iid, "state.json")
+                if os.path.exists(st): last = max(last or 0, os.path.getmtime(st))
+            rows.append({"name": name, "home": home, "file": path, **row,
+                         "last_run": time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else None})
+    return rows
+
 # ---------- schedule ----------
 CRONTAB = shlex.split(os.environ.get("FLOW_CRONTAB") or "crontab")   # tests point this at a fake
 
@@ -912,6 +949,10 @@ def main(a):
         if cmd == "new":
             if len(rest) < 2: die("usage: flow new block NAME [--external WHO] [--check] [--record] | flow new workflow NAME BLOCK...")
             print(json.dumps(new(rest[0], rest[1], rest[2:]))); return 0
+        if cmd == "catalog":
+            rows = catalog()
+            for r in rows: print(json.dumps(r))
+            return 1 if any(not r["valid"] for r in rows) else 0
         if cmd == "validate":
             wd = os.path.join(HOME, "workflows")
             names = rest or ([f[:-5] for f in sorted(os.listdir(wd)) if f.endswith(".yaml")] if os.path.isdir(wd) else [])
