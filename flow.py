@@ -836,7 +836,12 @@ def main(a):
             try: inp = json.loads(rest[1]) if len(rest) > 1 else {}
             except ValueError: die("input is not valid JSON")
             st = new_item(rest[0], inp, "%s-%s" % (rest[0], time.strftime("%Y%m%d-%H%M")))
-            print(json.dumps({"added": st["id"] if st else None, "tick": tick(rest[0])})); return 0
+            res = tick(rest[0])
+            # the exit code is the scheduler's only signal (Reza 2026-12-02): a run whose items got stuck, or a tick that
+            # could not read its items, exits 1 so the box job alerts; an item waiting on Reza's approval is not a failure
+            stuck = sorted(s["id"] for s in all_items(rest[0]) if st and s["id"].startswith(st["id"]) and s["status"] == "stuck")
+            if stuck: res["stuck"] = stuck
+            print(json.dumps({"added": st["id"] if st else None, "tick": res})); return 1 if (stuck or res.get("unreadable")) else 0
         if cmd == "schedule":
             print(json.dumps({"scheduled": schedule_sync()}, indent=1)); return 0
         if cmd == "report":

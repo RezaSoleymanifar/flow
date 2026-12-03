@@ -943,6 +943,13 @@ class Schedule(Base):
         self.script(GOOD, PASS, SENT); out = json.loads(self.flow("run", "reply", json.dumps({"name": "Sam"})))
         self.assertTrue(out["added"].startswith("reply-")); self.assertEqual(self.state(out["added"])["status"], "done")
 
+    def test_run_exits_1_when_its_item_gets_stuck(self):   # the scheduler alerts on the exit code (Reza 2026-12-02)
+        self.block("draft", {"output": {"type": "object"}, "check": "check.py"},
+                   check="print('on the do-not-contact list'); raise SystemExit(2)\n")
+        self.script({}, {}, {}); p = self.run_flow("run", "reply", json.dumps({"name": "Sam"}))
+        out = json.loads(p.stdout)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr); self.assertEqual(out["tick"]["stuck"], [out["added"]])
+
     def test_validate_refuses_a_bad_schedule(self):
         self.workflow("reply", REPLY + "schedule: \"every morning\"\n")
         self.assertIn("5-field cron", json.loads(self.run_flow("validate", "reply").stdout)["reply"][0])
