@@ -70,10 +70,9 @@ classify: {block: classify, routes: [{to: merge}]}     # many children, in paral
 merge:    {join: true, gate: true, routes: [{to: apply}]}   # one item, one approval
 ```
 
-**Schedules** live in the workflow file: `schedule: "52 6 * * *"` (5-field cron). `flow schedule` writes one
-crontab line per scheduled workflow into a block owned by that FLOW_HOME, carrying its FLOW_* settings; other lines
-and other homes are left alone, and removing `schedule:` then rerunning it removes the line. Each line calls
-`flow run WORKFLOW`, which adds a run keyed by the minute and ticks it.
+**Schedules** are a property, not something flow runs: `schedule: "52 6 * * *"` (5-field cron) in the workflow file
+says when it should run, and `flow catalog` reports it. The host's scheduler (on the box, the jobs tool) reads it and
+calls `flow run WORKFLOW`, which adds a run keyed by the minute and ticks it. Flow never touches the crontab.
 
 ## How a step runs
 

@@ -933,29 +933,9 @@ class Join(Base):
 
 
 class Schedule(Base):
-    """A workflow declares `schedule:`; `flow schedule` owns one crontab block per FLOW_HOME; cron calls `flow run`."""
-    def setUp(self):
-        super().setUp()
-        fake = os.path.join(self.fake, "crontab.py")
-        with open(fake, "w") as f:
-            f.write("import sys,os\np=os.path.join(os.environ['FAKE_DIR'],'crontab.txt')\n"
-                    "if sys.argv[1]=='-l':\n    sys.exit(1) if not os.path.exists(p) else sys.stdout.write(open(p).read())\n"
-                    "else: open(p,'w').write(sys.stdin.read())\n")
-        self.env["FLOW_CRONTAB"] = "%s %s" % (sys.executable, fake)
-        with open(os.path.join(self.fake, "crontab.txt"), "w") as f: f.write("PATH=/usr/bin\n15 4 * * * other-job\n")
-
-    def cron(self):
-        with open(os.path.join(self.fake, "crontab.txt")) as f: return f.read()
-
-    def test_schedule_writes_one_line_per_scheduled_workflow_and_keeps_other_lines(self):
-        self.workflow("reply", REPLY + "schedule: \"52 6 * * *\"\n")
-        self.flow("schedule"); c = self.cron()
-        self.assertIn("15 4 * * * other-job", c)
-        line = [l for l in c.splitlines() if l.startswith("52 6 * * *")][0]
-        self.assertIn("run reply", line); self.assertIn("FLOW_HOME=", line)
-        self.flow("schedule"); self.assertEqual(self.cron(), c)                       # idempotent
-        self.workflow("reply", REPLY); self.flow("schedule")                          # schedule removed: block gone
-        self.assertNotIn("run reply", self.cron()); self.assertIn("other-job", self.cron())
+    """A workflow declares `schedule:` as a property; the host's scheduler reads it and calls `flow run`."""
+    def test_flow_does_not_schedule(self):   # Reza 2026-12-03: jobs schedule, flow runs; schedule: is a property
+        p = self.run_flow("schedule"); self.assertNotEqual(p.returncode, 0); self.assertIn("does not schedule", p.stderr + p.stdout)
 
     def test_run_adds_a_minute_keyed_item_and_ticks_it(self):
         self.script(GOOD, PASS, SENT); out = json.loads(self.flow("run", "reply", json.dumps({"name": "Sam"})))

@@ -10,8 +10,7 @@ pointers. Retry, loop back and jump are all the same move: point the item at a s
                                        FLOW_HOME/flavors.yaml ({workflow: {flavor: input}}), becomes data.input; --key dedupes
   flow tick [WORKFLOW]                 run every ready item until it ends, waits at a gate or gets stuck
   flow run WORKFLOW [JSON]             add a run keyed by the minute, then tick that workflow (what a schedule calls)
-  flow schedule                        write each workflow's `schedule:` (5-field cron) into the crontab, one line per
-                                       workflow, in a block owned by this FLOW_HOME; other lines and homes are untouched
+  (scheduling is not flow's job: `schedule:` is a property that the host's scheduler reads from `flow catalog`)
   flow report [WORKFLOW] [--since DATE]   items, Claude calls, cost, tokens (in, cached, out), retries, wait per step
   flow status [WORKFLOW]               one JSON line per item
   flow show ITEM                       one item's whole state (ITEM may be WORKFLOW/ID when ids collide)
@@ -676,36 +675,6 @@ def catalog():
                          "last_run": time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else None})
     return rows
 
-# ---------- schedule ----------
-CRONTAB = shlex.split(os.environ.get("FLOW_CRONTAB") or "crontab")   # tests point this at a fake
-
-def schedule_lines():
-    """One crontab line per workflow that declares `schedule:`, carrying this home's FLOW_* settings."""
-    out, wd = [], os.path.join(HOME, "workflows")
-    env = [("FLOW_HOME", HOME)] + [(k, os.environ[k]) for k in ("FLOW_RUNS", "FLOW_CLAUDE", "FLOW_PARALLEL", "FLOW_TIMEOUT") if os.environ.get(k)]
-    env = " ".join("%s=%s" % (k, shlex.quote(v)) for k, v in env)
-    for f in sorted(os.listdir(wd)) if os.path.isdir(wd) else []:
-        if not f.endswith(".yaml"): continue
-        sch = workflow(f[:-5]).get("schedule")
-        if sch: out.append("%s %s %s %s run %s >> %s 2>&1" % (sch, env, shlex.quote(sys.executable), shlex.quote(os.path.realpath(__file__)),
-                                                             f[:-5], shlex.quote(os.path.join(RUNS, "cron.log"))))
-    return out
-
-def schedule_sync():
-    begin, end = "# flow: begin " + HOME, "# flow: end " + HOME
-    p = subprocess.run(CRONTAB + ["-l"], capture_output=True, text=True)
-    keep, inside = [], False
-    for l in (p.stdout if p.returncode == 0 else "").splitlines():
-        if l == begin: inside = True; continue
-        if l == end: inside = False; continue
-        if not inside: keep.append(l)
-    mine = schedule_lines()
-    if mine: keep += [begin, "# managed by `flow schedule`: edit schedule: in %s/workflows, then rerun it" % HOME] + mine + [end]
-    q = subprocess.run(CRONTAB + ["-"], input="\n".join(keep).strip("\n") + "\n", capture_output=True, text=True)
-    if q.returncode: die("crontab refused the update: " + (q.stderr.strip() or "no reason given"))
-    return mine
-
-
 # ---------- validate ----------
 def validate(name):
     try: wf = workflow(name)
@@ -899,7 +868,8 @@ def main(a):
             if stuck: res["stuck"] = stuck
             print(json.dumps({"added": st["id"] if st else None, "tick": res})); return 1 if (stuck or res.get("unreadable")) else 0
         if cmd == "schedule":
-            print(json.dumps({"scheduled": schedule_sync()}, indent=1)); return 0
+            die("flow does not schedule (Reza 2026-12-03): `schedule:` is a property; the host's scheduler reads it "
+                "from `flow catalog` (on the box: the jobs tool)")
         if cmd == "report":
             since = None
             if "--since" in rest:
