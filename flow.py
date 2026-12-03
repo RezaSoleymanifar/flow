@@ -485,8 +485,19 @@ def route(wf, st, out):
         st.update(step=r["to"], status="ready", attempt=0, feedback=None, reason=None); save(st); return
     stop(st, "no route matched")
 
+def forget_sessions(st):
+    """A finished item resumes no conversation, so its judge sessions go (Reza 2026-12-02: one copy of everything).
+    Judges run in the temp dir, so Claude Code keeps them under <config>/projects/<temp dir as a slug>/; sessions of
+    steps that run in a real directory stay where they are."""
+    base = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects",
+                        re.sub(r"[^A-Za-z0-9]", "-", tempfile.gettempdir()))
+    for sid in (st.get("sessions") or {}).values():
+        try: os.remove(os.path.join(base, "%s.jsonl" % sid))
+        except (OSError, TypeError): pass
+
 def finish(st, status):
     st["status"] = status; event(st, status); save(st)
+    if status == "done": forget_sessions(st)
     nudge_join(st)
 
 JOIN_LOCK = threading.RLock()
@@ -533,7 +544,9 @@ def try_join(wf, st):
             m["join_of"] = gid; m["status"] = "waiting" if (wf["steps"][j] or {}).get("gate") else "collecting"
         m["data"][j]["parts"].append(st["data"]); m["data"][j]["items"].append(st["id"])
         event(m, "merged", child=st["id"])
-        event(st, "joined", into=m["id"]); st["status"] = "done"; save(st)
+        # one copy (Reza 2026-12-02): the child's data now lives in the merged item; the child keeps only the pointer
+        st["data"] = {"merged_into": m["id"]}
+        event(st, "joined", into=m["id"]); st["status"] = "done"; save(st); forget_sessions(st)
         settle(m)
 
 def nudge_join(st):

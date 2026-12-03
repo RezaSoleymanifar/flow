@@ -857,6 +857,24 @@ class Join(Base):
         self.assertEqual(len(self.events("merged")), 2)                         # one write per arrival
         self.flow("approve", "s1.merge"); self.assertEqual(self.state("s1.merge")["status"], "done")
 
+    def test_a_joined_child_keeps_only_a_pointer(self):   # one copy (Reza 2026-12-02): its data lives in the merge
+        self.fan(["Ann", "Bob"]); self.script({"n": 1}, {"n": 2}); self.tick()
+        self.assertEqual(self.state("ann")["data"], {"merged_into": "s1.merge"})
+        self.assertEqual([p["handle"]["n"] for p in self.merge()["parts"]], [1, 2])
+
+    def test_finished_judge_sessions_are_deleted(self):
+        import importlib.util, tempfile, re as _re
+        cfg = tempfile.mkdtemp(); os.environ["CLAUDE_CONFIG_DIR"] = cfg
+        try:
+            spec = importlib.util.spec_from_file_location("flow_mod", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "flow.py"))
+            fm = importlib.util.module_from_spec(spec); spec.loader.exec_module(fm)
+            d = os.path.join(cfg, "projects", _re.sub(r"[^A-Za-z0-9]", "-", tempfile.gettempdir())); os.makedirs(d)
+            open(os.path.join(d, "sid-1.jsonl"), "w").close(); open(os.path.join(d, "other.jsonl"), "w").close()
+            fm.forget_sessions({"sessions": {"classify": "sid-1"}})
+            self.assertEqual(sorted(os.listdir(d)), ["other.jsonl"])
+        finally:
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+
     def test_the_first_arrival_is_on_disk_before_its_siblings_finish(self):
         self.fan(["Ann", "Bob"], handle_gate=True); self.script({"n": 1}, {"n": 2}); self.tick()
         self.flow("approve", "ann")
