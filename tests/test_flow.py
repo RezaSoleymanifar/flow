@@ -933,7 +933,7 @@ class Join(Base):
 
 
 class Schedule(Base):
-    """A workflow declares `schedule:` as a property; the host's scheduler reads it and calls `flow run`."""
+    """Flow never schedules: the host's job system calls `flow run`; a workflow may not carry a schedule."""
     def test_flow_does_not_schedule(self):   # Reza 2026-12-03: jobs schedule, flow runs; schedule: is a property
         p = self.run_flow("schedule"); self.assertNotEqual(p.returncode, 0); self.assertIn("does not schedule", p.stderr + p.stdout)
 
@@ -948,6 +948,6 @@ class Schedule(Base):
         out = json.loads(p.stdout)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr); self.assertEqual(out["tick"]["stuck"], [out["added"]])
 
-    def test_validate_refuses_a_bad_schedule(self):
-        self.workflow("reply", REPLY + "schedule: \"every morning\"\n")
-        self.assertIn("5-field cron", json.loads(self.run_flow("validate", "reply").stdout)["reply"][0])
+    def test_validate_refuses_a_schedule_in_the_workflow(self):   # the host's job system owns scheduling
+        self.workflow("reply", REPLY + "schedule: \"52 6 * * *\"\n")
+        self.assertIn("job system", json.loads(self.run_flow("validate", "reply").stdout)["reply"][0])

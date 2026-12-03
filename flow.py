@@ -10,7 +10,7 @@ pointers. Retry, loop back and jump are all the same move: point the item at a s
                                        FLOW_HOME/flavors.yaml ({workflow: {flavor: input}}), becomes data.input; --key dedupes
   flow tick [WORKFLOW]                 run every ready item until it ends, waits at a gate or gets stuck
   flow run WORKFLOW [JSON]             add a run keyed by the minute, then tick that workflow (what a schedule calls)
-  (scheduling is not flow's job: `schedule:` is a property that the host's scheduler reads from `flow catalog`)
+  (scheduling is not flow's job: the host's job system runs `flow run WORKFLOW`; a workflow never says when)
   flow report [WORKFLOW] [--since DATE]   items, Claude calls, cost, tokens (in, cached, out), retries, wait per step
   flow status [WORKFLOW]               one JSON line per item
   flow show ITEM                       one item's whole state (ITEM may be WORKFLOW/ID when ids collide)
@@ -21,7 +21,8 @@ pointers. Retry, loop back and jump are all the same move: point the item at a s
   flow fail ITEM REASON                report that an external step could not be done
   flow validate [WORKFLOW]             check workflow files and the blocks they use
   flow catalog                         every workflow in every flows home (FLOW_HOMES, or ~/*/flows and ~/*/flow):
-                                       one JSON line each: name, home, description, schedule, steps, valid, last run
+                                       one JSON line each: name, home, description, schedule (read-only, from
+                                       FLOW_SCHEDULES_CMD: the host's job system), steps, valid, last run
   flow new block NAME [--external WHO] [--check] [--record]   scaffold blocks/NAME (block.yaml, prompt.md, stubs)
   flow new workflow NAME BLOCK [BLOCK...]                      scaffold workflows/NAME.yaml as a straight chain
 
@@ -652,7 +653,11 @@ def catalog_homes():
 
 def catalog():
     """One row per workflow file, read straight from disk (nothing stored, so nothing drifts)."""
-    rows = []
+    rows, scheds = [], {}
+    if os.environ.get("FLOW_SCHEDULES_CMD"):   # read-only: the host's job system says when each workflow runs
+        try: scheds = json.loads(subprocess.run(shlex.split(os.environ["FLOW_SCHEDULES_CMD"]), capture_output=True,
+                                                text=True, timeout=60).stdout or "{}")
+        except Exception: scheds = {}
     for home in catalog_homes():
         wd, runs = os.path.join(home, "workflows"), os.path.join(home, "runs")
         for f in sorted(os.listdir(wd)):
@@ -661,8 +666,9 @@ def catalog():
             try:
                 text = open(path).read(); wf = yaml.safe_load(text) or {}
                 first = next((l.lstrip("# ").strip() for l in text.splitlines() if l.startswith("#")), "")
-                problems = [k for k in ("start", "steps") if k not in wf] + ([] if first else ["description (first-line comment)"])
-                row = {"description": first, "schedule": wf.get("schedule"), "steps": len(wf.get("steps") or {}),
+                problems = [k for k in ("start", "steps") if k not in wf] + ([] if first else ["description (first-line comment)"]) \
+                           + (["schedule: belongs to the job system"] if "schedule" in wf else [])
+                row = {"description": first, "schedule": scheds.get(name), "steps": len(wf.get("steps") or {}),
                        "valid": not problems, "problems": problems}
             except Exception as e:
                 row = {"valid": False, "problems": ["unreadable: %s" % type(e).__name__]}
@@ -680,9 +686,8 @@ def validate(name):
     try: wf = workflow(name)
     except Exception as e: return ["%s: %s" % (name, e)]
     errs, steps = [], wf["steps"]
-    sch = wf.get("schedule")
-    if sch is not None and (not isinstance(sch, str) or len(sch.split()) != 5 or "%" in sch):
-        errs.append("schedule must be a 5-field cron expression like \"52 6 * * *\", got %r" % (sch,))
+    if "schedule" in wf:   # Reza 2026-12-03: flow is workflows only; the host's job system owns when they run
+        errs.append("schedule: does not belong in a workflow; the host's job system schedules it (box: jobs add)")
     for s, cfg in steps.items():
         cfg = cfg or {}
         if cfg.get("join"):
@@ -868,8 +873,8 @@ def main(a):
             if stuck: res["stuck"] = stuck
             print(json.dumps({"added": st["id"] if st else None, "tick": res})); return 1 if (stuck or res.get("unreadable")) else 0
         if cmd == "schedule":
-            die("flow does not schedule (Reza 2026-12-03): `schedule:` is a property; the host's scheduler reads it "
-                "from `flow catalog` (on the box: the jobs tool)")
+            die("flow does not schedule (Reza 2026-12-03): the host's job system runs `flow run WORKFLOW` "
+                "(on the box: jobs add); flow catalog shows those schedules read-only")
         if cmd == "report":
             since = None
             if "--since" in rest:

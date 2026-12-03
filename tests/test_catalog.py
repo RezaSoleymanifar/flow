@@ -19,5 +19,14 @@ class Catalog(unittest.TestCase):
             self.assertIn("start", rows["bad"]["problems"])
             self.assertEqual(p.returncode, 1)   # a malformed workflow fails the command
 
+    def test_schedule_is_read_only_from_the_job_system(self):
+        with tempfile.TemporaryDirectory() as t:
+            os.makedirs(os.path.join(t, "a", "workflows"))
+            open(os.path.join(t, "a", "workflows", "w.yaml"), "w").write("# w\nstart: x\nsteps: {x: {routes: [{to: end}]}}\n")
+            cmd = "%s -c \"print('{\\\"w\\\": \\\"daily 06:52\\\"}')\"" % sys.executable
+            env = dict(os.environ, FLOW_HOMES=os.path.join(t, "a"), FLOW_SYNC="0", FLOW_SCHEDULES_CMD=cmd)
+            r = json.loads(subprocess.run([sys.executable, FLOW, "catalog"], capture_output=True, text=True, env=env).stdout)
+            self.assertEqual(r["schedule"], "daily 06:52")
+
 if __name__ == "__main__":
     unittest.main()
