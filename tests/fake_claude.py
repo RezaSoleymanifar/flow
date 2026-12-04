@@ -33,7 +33,9 @@ args, a = {}, sys.argv[1:]
 i = 0
 while i < len(a):
     f = a[i]
-    if f in VALUE:
+    if f == "-p" and (i + 1 >= len(a) or a[i + 1].startswith("--")):   # print mode, prompt on stdin (as the real CLI)
+        args[f] = sys.stdin.read(); i += 1
+    elif f in VALUE:
         if i + 1 >= len(a): fail("error: option '%s' argument missing" % f)
         args[f] = a[i + 1]; i += 2
     elif f in BOOL: args[f] = True; i += 1

@@ -222,7 +222,7 @@ def evaluate(expr, out, data):
 
 
 # ---------- claude ----------
-def record(cmd, p):
+def record(cmd, p, msg=""):
     if not RECORD: return
     os.makedirs(RECORD, exist_ok=True)
     with open(os.path.join(RECORD, "%d-%s.json" % (time.time() * 1000, uuid.uuid4().hex[:6])), "w") as f:
@@ -259,7 +259,8 @@ def usage_of(stdout):
 
 def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=None):
     """One headless turn. Returns (output_or_None, reason_or_None, session_id, cost)."""
-    cmd = CLAUDE + ["-p", msg, "--output-format", "json", "--json-schema", json.dumps(schema),
+    # The message goes on stdin, not argv: Linux caps one argument at 128 KB, and an item can be bigger (Reza 2026-12-04)
+    cmd = CLAUDE + ["-p", "--output-format", "json", "--json-schema", json.dumps(schema),
                     "--permission-mode", "dontAsk", "--strict-mcp-config", "--tools", ",".join(tools)]
     allowed = list(tools) + ["mcp__%s" % s for s in (mcp or {})]
     if allowed: cmd += ["--allowedTools", ",".join(allowed)]
@@ -270,14 +271,14 @@ def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=Non
     cmd += ["--resume", session] if resume else ["--session-id", session]
     global LAST_SECONDS, LAST_TOKENS; t0 = time.time(); LAST_TOKENS = {}
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT)
+        p = subprocess.run(cmd, cwd=cwd, input=msg, capture_output=True, text=True, timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
         LAST_SECONDS = round(time.time() - t0, 2); return None, "the session timed out after %ss" % TIMEOUT, None, None
     except OSError as e:
         LAST_SECONDS = round(time.time() - t0, 2); return None, "could not start claude: %s" % e, None, None
     LAST_SECONDS = round(time.time() - t0, 2)   # wall time of this call, logged on the work/review event
     LAST_TOKENS = usage_of(p.stdout)
-    record(cmd, p)
+    record(cmd, p, msg)
     return parse_reply(p.stdout, p.returncode, p.stderr, schema)
 
 def session_lost(reason):
