@@ -83,6 +83,12 @@ Every item-step pair keeps its own Claude session, so its conversation history i
 holds the session pointers; retry, loop back, reject and jump all resume the target step's session. The reviewer is
 always a fresh session.
 
+### Proof travels with the claim (Reza 2026-12-04)
+
+A worker hands its check script exactly what the check needs: each fact with the place it came from (a number with
+its row id; a computed number with its inputs). The check only verifies that proof, looking where it points; it
+never searches for where a claim might come from. Missing or wrong proof fails the answer, which is retried.
+
 ## Planned: step profiles on the Claude Code surface
 
 Decided 2026-11-28: Flow builds on plain Claude Code (`claude -p`, Reza's subscription) plus the Agent SDK, not a third-party framework. Each workflow step gets a **profile**: one file that picks exactly which parts of the surface below that step runs with. Claude may propose profile edits; they land only with Reza's approval (bin/work).
