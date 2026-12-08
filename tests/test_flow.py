@@ -353,6 +353,12 @@ class FanOut(Base):
         self.assertEqual(sorted(self.statuses("follow")), ["night1", "night2", "t1", "t2"])
         self.assertEqual(len(self.calls()), n + 1)
 
+    def test_run_exits_1_when_a_fanned_out_child_gets_stuck(self):   # 2026-12-07: children keep their own ids
+        self.block("archive", {"output": {"type": "object"}, "check": "check.py"}, check="print('send failed'); raise SystemExit(2)\n")
+        self.script({"replies": [{"key": "t1", "from": "A"}]}, {}, {}, {}, {})
+        p = self.run_flow("run", "follow"); out = json.loads(p.stdout)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr); self.assertEqual(out["tick"]["stuck"], ["t1"])
+
     def test_empty_list_finishes_without_children(self):
         self.add(key="n", wf="follow"); self.script({"replies": []}); self.tick()
         self.assertEqual(self.statuses("follow"), {"n": "done"})

@@ -144,6 +144,17 @@ def block(name):
 
 def item_dir(wf, iid): return os.path.join(RUNS, wf, iid)
 
+def run_items(wfname, root):
+    """The run's own item plus every item it fanned out, at any depth: children carry their parent in group.id and keep
+    their own ids (a person's slug), so an id prefix misses them (2026-12-07: a stuck fan-out exited 0, no alert)."""
+    items = all_items(wfname); ids = {root}; grew = True
+    while grew:
+        grew = False
+        for s in items:
+            if s["id"] not in ids and (s["id"].startswith(root) or (s.get("group") or {}).get("id") in ids): ids.add(s["id"]); grew = True
+    return [s for s in items if s["id"] in ids]
+
+
 def all_items(wfname=None, bad=None):
     """Every readable item. Unreadable state files are listed in `bad`, never crash the runner."""
     out = []
@@ -871,7 +882,7 @@ def main(a):
             res = tick(rest[0])
             # the exit code is the scheduler's only signal (Reza 2026-12-02): a run whose items got stuck, or a tick that
             # could not read its items, exits 1 so the box job alerts; an item waiting on Reza's approval is not a failure
-            stuck = sorted(s["id"] for s in all_items(rest[0]) if st and s["id"].startswith(st["id"]) and s["status"] == "stuck")
+            stuck = sorted(s["id"] for s in run_items(rest[0], st["id"]) if s["status"] == "stuck") if st else []
             if stuck: res["stuck"] = stuck
             print(json.dumps({"added": st["id"] if st else None, "tick": res})); return 1 if (stuck or res.get("unreadable")) else 0
         if cmd == "schedule":
