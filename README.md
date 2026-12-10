@@ -97,7 +97,7 @@ What Claude Code exposes, and how a step selects it:
 
 | Piece | Per-step switch |
 |---|---|
-| CLAUDE.md / standing context | working dir, `--append-system-prompt(-file)`, `--system-prompt` |
+| AGENTS.md / standing context | working dir, `--append-system-prompt(-file)`, `--system-prompt` |
 | settings.json (model, env, defaults) | `--settings <file-or-json>`, `--model` |
 | Permissions (allow/deny, modes) | `--allowedTools`, `--disallowedTools`, `--permission-mode`, `--permission-prompts none` |
 | Hooks (SessionStart, UserPromptSubmit, Pre/PostToolUse, PermissionRequest, Stop, SubagentStop, PreCompact, SessionEnd) | inside `--settings` |
