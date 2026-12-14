@@ -738,7 +738,8 @@ class External(Base):
 
 
 class SyncTest(unittest.TestCase):
-    """GitHub is the one copy: a run pulls what others pushed, pushes local commits, refuses uncommitted edits."""
+    """GitHub is the one copy: a run pulls what others pushed, refuses uncommitted edits, and never pushes (protected main:
+    only the merge gate publishes); a local commit not on GitHub leaves the run going on the local copy."""
     def test_sync(self):
         import shutil, tempfile
         root = tempfile.mkdtemp(); remote, a, b = (os.path.join(root, x) for x in ("remote.git", "a", "b"))
@@ -757,8 +758,8 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(tick(b).returncode, 0); self.assertEqual(git(b, "rev-parse", "HEAD"), git(a, "rev-parse", "HEAD"))   # pulled
         open(os.path.join(b, "note"), "w").write("2")
         r = tick(b); self.assertNotEqual(r.returncode, 0); self.assertIn("uncommitted", r.stdout + r.stderr)                 # refused
-        git(b, "commit", "-qam", "m"); self.assertEqual(tick(b).returncode, 0)
-        self.assertEqual(git(remote, "rev-parse", "main"), git(b, "rev-parse", "HEAD"))                                       # pushed
+        git(b, "commit", "-qam", "m"); r = tick(b); self.assertEqual(r.returncode, 0); self.assertIn("local commit", r.stderr)
+        self.assertEqual(git(remote, "rev-parse", "main"), git(a, "rev-parse", "HEAD"))                                       # not pushed
         shutil.rmtree(root)
 
 if __name__ == "__main__":
