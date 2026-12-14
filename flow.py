@@ -830,8 +830,8 @@ def _git(d, *a):
     return subprocess.run(["git", "-C", d] + list(a), capture_output=True, text=True, timeout=120)
 
 def sync_code():
-    """GitHub is the one copy of the code. Before work runs, this machine refuses uncommitted edits, pushes its own
-    commits and pulls everyone else's, for the engine's repo and FLOW_HOME's. A repo with no upstream is left alone;
+    """GitHub is the one copy of the code. Before work runs, this machine refuses uncommitted edits; its own
+    commits stay put (the merge gate publishes them) and it pulls everyone else's, for the engine's repo and FLOW_HOME's. A repo with no upstream is left alone;
     an unreachable GitHub only warns. If the engine itself was updated, flow restarts on the new code. FLOW_SYNC=0: off."""
     if os.environ.get("FLOW_SYNC", "1") == "0": return
     engine_top = _git(os.path.dirname(os.path.realpath(__file__)), "rev-parse", "--show-toplevel").stdout.strip()
@@ -843,8 +843,11 @@ def sync_code():
         if _git(top, "fetch", "-q").returncode:
             print("flow: GitHub unreachable for %s; running on the local copy" % top, file=sys.stderr); continue
         ahead, behind = map(int, _git(top, "rev-list", "--left-right", "--count", "HEAD...@{u}").stdout.split())
-        if ahead and behind: die("%s has diverged from GitHub (%d local, %d remote commits); merge first" % (top, ahead, behind))
-        if ahead and _git(top, "push", "-q").returncode: die("could not push %s to GitHub" % top)
+        # Every code repo is a protected branch (Reza 2026-12-06): only the merge gate puts commits on GitHub's main, so
+        # flow never pushes. Local-only commits (e.g. bin/publish's history-only sync merges) wait for publish; flow runs.
+        if ahead:
+            print("flow: %s has %d local commit(s) not on GitHub (publish/gate sends them); running on the local copy"
+                  % (top, ahead), file=sys.stderr); continue
         if behind:
             if _git(top, "merge", "-q", "--ff-only", "@{u}").returncode: die("could not update %s from GitHub" % top)
             restart |= top == engine_top
