@@ -398,6 +398,19 @@ class Safety(Base):
         self.assertEqual(c["model"], "sonnet"); self.assertEqual(c["allowed"], "mcp__mail")
         self.assertEqual(json.loads(c["mcp"]), {"mcpServers": {"mail": {"command": "mail-mcp"}}})
 
+    def test_mcp_tools_narrow_a_server_to_the_named_tools(self):
+        self.block("archive", {"output": {"type": "object"}, "mcp": {"box": {"type": "http", "url": "http://x"}, "mail": {"command": "m"}},
+                               "mcp_tools": {"box": ["web__click", "phone_act"]}})
+        self.workflow("reply", "start: a\nsteps:\n  a: {block: archive}\n")
+        self.add(); self.script({}); self.tick()
+        self.assertEqual(self.calls()[0]["allowed"], "mcp__box__web__click,mcp__box__phone_act,mcp__mail")
+
+    def test_permission_mode_defaults_to_dont_ask_and_a_block_may_pick_auto(self):
+        self.block("archive", {"output": {"type": "object"}, "mcp": {"box": {"type": "http", "url": "http://x"}}, "permission_mode": "auto"})
+        self.workflow("reply", "start: a\nsteps:\n  a: {block: archive}\n")
+        self.add(); self.script({}); self.tick()
+        self.assertEqual(self.calls()[0]["permission"], "auto")
+
     def test_the_answer_reaches_checks_only_as_data(self):
         self.block("draft", {"output": DRAFT_ANY, "check": "check.py"},
                    check="import json,sys\nd=json.load(sys.stdin)\nopen('seen.json','w').write(json.dumps(d))\n")
@@ -837,6 +850,12 @@ class Drivers(Base):
         self.driver("import sys\nsys.exit(3)", external=None, once=False)
         self.add(key="d1", wf="ship"); self.tick()
         self.assertIn("no external owner", self.state("d1")["reason"])
+
+    def test_declining_driver_with_a_worker_owner_runs_the_worker_unattended(self):
+        self.driver("import sys\nsys.exit(3)", external="worker", once=False)
+        self.add(key="d1", wf="ship"); self.script({"sent": True}); self.tick()
+        st = self.state("d1"); self.assertEqual(st["status"], "done"); self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.events("external"), [])
 
     def test_validate_catches_a_missing_driver_script(self):
         self.driver("print('{}')"); os.remove(os.path.join(self.home, "blocks", "ship", "drive.py"))
