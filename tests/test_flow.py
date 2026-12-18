@@ -525,6 +525,12 @@ class Validate(Base):
         self.workflow(name, text); p = self.run_flow("validate", name)
         return json.loads(p.stdout)[name]
 
+    def test_refuses_a_bad_lane_key(self):
+        self.block("post", {"output": {"type": "object"}, "lane_key": "data.input.device"})
+        self.block("post2", {"output": {"type": "object"}, "lane": "d", "lane_key": "open('x')"})
+        out = " ".join(self.problems("start: a\nsteps:\n  a: {block: post, routes: [{to: b}]}\n  b: {block: post2}\n"))
+        self.assertIn("lane_key needs a lane name", out); self.assertIn("bad lane_key", out)
+
     def test_good_workflow_has_no_problems(self):
         self.assertEqual(json.loads(self.flow("validate", "reply"))["reply"], [])
 
@@ -586,6 +592,25 @@ class Parallel(Base):
         self.script({"__sleep": 1}, {"__sleep": 1}, {"__sleep": 1})
         t0 = time.time(); self.run_flow("tick", env=dict(self.env, FLOW_PARALLEL="4")); dt = time.time() - t0
         self.assertLess(dt, 3.5)                                          # t1 ran alongside c1, c2 queued once
+
+    def test_lane_key_makes_one_lane_per_value(self):
+        self.block("post", {"output": {"type": "object"}, "lane": "device", "lane_key": "data.input.device"})
+        self.workflow("p", "start: a\nsteps:\n  a: {block: post}\n")
+        self.add({"device": "phone1"}, key="a1", wf="p"); self.add({"device": "phone1"}, key="a2", wf="p")
+        self.add({"device": "phone2"}, key="b1", wf="p")
+        self.script({"__sleep": 1}, {"__sleep": 1}, {"__sleep": 1})
+        t0 = time.time(); self.run_flow("tick", env=dict(self.env, FLOW_PARALLEL="4")); dt = time.time() - t0
+        self.assertGreater(dt, 1.8, "two items on one device overlapped")
+        self.assertLess(dt, 3.5, "different devices did not run side by side")
+        self.assertEqual(set(self.statuses("p").values()), {"done"})
+
+    def test_lane_key_without_a_value_shares_the_named_lane(self):
+        self.block("post", {"output": {"type": "object"}, "lane": "device", "lane_key": "data.input.device"})
+        self.workflow("p", "start: a\nsteps:\n  a: {block: post}\n")
+        self.add({}, key="n1", wf="p"); self.add({"device": ""}, key="n2", wf="p")
+        self.script({"__sleep": 1}, {"__sleep": 1})
+        t0 = time.time(); self.run_flow("tick", env=dict(self.env, FLOW_PARALLEL="4")); dt = time.time() - t0
+        self.assertGreater(dt, 1.8, "keyless items left the shared lane")
 
     def test_parallel_items_keep_separate_state_and_sessions(self):
         self.slow_block("plain"); self.workflow("p", "start: a\nsteps:\n  a: {block: plain, routes: [{to: b}]}\n  b: {block: plain}\n")

@@ -42,7 +42,8 @@ Before add, tick and run, flow syncs the engine's and FLOW_HOME's git repos with
 Env: FLOW_HOME (default: ./flows or . of the folder you run it from, else this folder), FLOW_RUNS (item state, default FLOW_HOME/runs), FLOW_CLAUDE (command that
 runs claude, default "claude"; setup.sh points it at the sandboxed wrapper), FLOW_TIMEOUT (seconds per turn),
 FLOW_RECORD (folder: save every raw claude reply, to build test fixtures from real runs), FLOW_PARALLEL (items at once; default 2 per CPU core, max 32; 0 = no cap)
-a block with `lane: <name>` runs one item at a time in that lane, oldest first).
+a block with `lane: <name>` runs one item at a time in that lane, oldest first; `lane_key: <expr>` over the
+item's data makes one lane per value, e.g. one per device).
 
 A route's `to` may be a list: the item forks, one child per branch, each with its own sessions.
 `each:` children get the element as data.input and the batch's input as data.batch.
@@ -609,6 +610,15 @@ def recover(wf, st):
         st["status"] = "ready"
     event(st, "recovered", status=st["status"]); save(st)
 
+def lane_name(b, data):
+    """The lane an item runs in at this block. `lane: NAME` alone is one lane for every item. With `lane_key: EXPR` (over
+    the item's data, like a route's `when`), each value is its own lane, NAME=value: one per device, account or login,
+    so a fleet grows by data, never by new blocks. An item with no value for the key falls back to the shared NAME."""
+    lane = b.get("lane")
+    if not lane or not b.get("lane_key"): return lane
+    v = evaluate(b["lane_key"], None, data)
+    return lane if isinstance(v, Missing) or v in (None, "") else "%s=%s" % (lane, v)
+
 def tick(wfname=None):
     os.makedirs(RUNS, exist_ok=True)
     # A named tick touches only its own workflow: it shares the global lock and holds its workflow lock, so `tick apply`
@@ -629,7 +639,7 @@ def tick(wfname=None):
             try: recover(wf_of(st), st)
             except ConfigError as e: stop(st, str(e))
     def lane_of(st):
-        try: return block(wf_of(st)["steps"][st["step"]]["block"]).get("lane")
+        try: return lane_name(block(wf_of(st)["steps"][st["step"]]["block"]), st["data"])
         except Exception: return None
     def work(st):
         try: run_step(wf_of(st), st)
@@ -695,6 +705,13 @@ def catalog():
     return rows
 
 # ---------- validate ----------
+def lane_problems(step, b):
+    if not b.get("lane_key"): return []
+    errs = [] if b.get("lane") else ["%s: lane_key needs a lane name" % step]
+    try: parse_cond(b["lane_key"])
+    except Exception as e: errs.append("%s: bad lane_key %r: %s" % (step, b["lane_key"], e))
+    return errs
+
 def validate(name):
     try: wf = workflow(name)
     except Exception as e: return ["%s: %s" % (name, e)]
@@ -710,6 +727,7 @@ def validate(name):
             b = block(cfg.get("block"))
             for k in ("check", "record", "driver", "review_view"):
                 if b.get(k) and not os.path.exists(os.path.join(b["dir"], b[k])): errs.append("%s: %s script %s is missing" % (s, k, b[k]))
+            errs += lane_problems(s, b)
           except Exception as e: errs.append("%s: %s" % (s, e))
         routes = cfg.get("routes", [])
         if not isinstance(routes, list): errs.append("%s: routes must be a list" % s); continue
