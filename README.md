@@ -93,7 +93,7 @@ never searches for where a claim might come from. Missing or wrong proof fails t
 
 ## Planned: step profiles on the Claude Code surface
 
-Decided 2026-11-28: Flow builds on plain Claude Code (`claude -p`, Reza's subscription) plus the Agent SDK, not a third-party framework. Each workflow step gets a **profile**: one file that picks exactly which parts of the surface below that step runs with. Claude may propose profile edits; they land only with Reza's approval (bin/work).
+Decided 2026-11-28: Flow builds on plain Claude Code (`claude -p`, Reza's subscription) plus the Agent SDK, not a third-party framework. Each workflow step gets a **profile**: one file that picks exactly which parts of the surface below that step runs with. Claude may propose profile edits; they merge only with Reza's approval (bin/work).
 
 What Claude Code exposes, and how a step selects it:
 
