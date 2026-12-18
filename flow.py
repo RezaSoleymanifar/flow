@@ -36,7 +36,11 @@ JSON, then the same checks and record as any answer. Exit 3 = "I can't handle th
 the block's `external` owner. One script per block; the block boundary is the script boundary.
 A block with `external: <who>` (e.g. chrome, human) is not run by a Claude session: the item waits in status
 "external" until `flow done` or `flow fail` brings the result. The result goes through the block's format,
-check and reviewer like any other answer.
+check and reviewer like any other answer. `external: worker` is the exception: the engine's own headless worker does it
+(the block's prompt, tools and mcp), so a driver that declines falls back to an unattended agent, not a wait.
+`mcp_tools: {server: [tool, ...]}` narrows an MCP server to those tools (default: the whole server).
+`permission_mode: auto` runs the worker in Claude Code's auto mode instead of dontAsk (for hosts whose managed
+settings ignore command-line allow rules: there the host's own policy and classifier decide).
 
 Before add, tick and run, flow syncs the engine's and FLOW_HOME's git repos with GitHub (FLOW_SYNC=0: off).
 Env: FLOW_HOME (default: ./flows or . of the folder you run it from, else this folder), FLOW_RUNS (item state, default FLOW_HOME/runs), FLOW_CLAUDE (command that
@@ -269,12 +273,16 @@ def usage_of(stdout):
     return {"in": (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0),
             "cached": u.get("cache_read_input_tokens") or 0, "out": u.get("output_tokens") or 0}
 
-def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=None):
-    """One headless turn. Returns (output_or_None, reason_or_None, session_id, cost)."""
+def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=None, mcp_tools=None, mode=None):
+    """One headless turn. Returns (output_or_None, reason_or_None, session_id, cost). mcp_tools ({server: [tool, ...]})
+    narrows a server to the named tools; a server it does not name is allowed whole. mode: the block's permission_mode
+    (default dontAsk: only the allowed tools run); "auto" lets Claude Code's own classifier and the host's managed
+    policy decide, for hosts whose managed settings ignore command-line allow rules."""
     # The message goes on stdin, not argv: Linux caps one argument at 128 KB, and an item can be bigger (Reza 2026-12-04)
     cmd = CLAUDE + ["-p", "--output-format", "json", "--json-schema", json.dumps(schema),
-                    "--permission-mode", "dontAsk", "--strict-mcp-config", "--tools", ",".join(tools)]
-    allowed = list(tools) + ["mcp__%s" % s for s in (mcp or {})]
+                    "--permission-mode", mode or "dontAsk", "--strict-mcp-config", "--tools", ",".join(tools)]
+    allowed = list(tools) + [n for s in (mcp or {}) for n in
+                             (["mcp__%s__%s" % (s, t) for t in (mcp_tools or {})[s]] if s in (mcp_tools or {}) else ["mcp__%s" % s])]
     if allowed: cmd += ["--allowedTools", ",".join(allowed)]
     if mcp: cmd += ["--mcp-config", json.dumps({"mcpServers": mcp})]
     if model: cmd += ["--model", model]
@@ -444,12 +452,12 @@ def run_step(wf, st):
             return judge(wf, st, step, b, cwd, out, reason)
         event(st, "driver_declined", reason=reason)
         if not b["external"]: return judge(wf, st, step, b, cwd, None, "driver declined and the block has no external owner: " + reason)
-    if b["external"]:   # someone outside the engine does this step; flow done / flow fail bring the result
+    if b["external"] and b["external"] != "worker":   # external: worker = the engine's own headless worker (unattended)   # someone outside the engine does this step; flow done / flow fail bring the result
         st["status"] = "external"; event(st, "external", who=b["external"], feedback=st.get("feedback")); save(st); return
     st["status"] = "running"; save(st)
     sid = st["sessions"].get(st["step"])
     resuming = sid is not None
-    run = lambda s, r: claude(worker_msg(b, st, r), b["output"], s, r, b["tools"], b.get("mcp"), b.get("model"), cwd)
+    run = lambda s, r: claude(worker_msg(b, st, r), b["output"], s, r, b["tools"], b.get("mcp"), b.get("model"), cwd, b.get("mcp_tools"), b.get("permission_mode"))
     out, reason, got, cost = run(sid or str(uuid.uuid4()), resuming)
     if resuming and session_lost(reason):   # the session file is gone: start this step over in a fresh one
         event(st, "session_lost", session=sid); del st["sessions"][st["step"]]; resuming = False
