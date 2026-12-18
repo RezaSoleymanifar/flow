@@ -50,7 +50,9 @@ verdict) to the workflow's own store, such as a database. If it fails, the item 
 **Parallelism** is not in the workflow files. The engine runs up to `FLOW_PARALLEL` ready items at once (default: two per CPU core, at most 32; 0 = no cap) 
 once, oldest first; each still gets its own session, checks, reviewer and record. A block with `lane: <name>` runs
 one item at a time in that lane, for a resource that cannot be shared (a logged-in browser, a printer); the name is
-the workflow's own. A route whose `to` is a list forks the item, one child per branch, each carrying the data so far.
+the workflow's own. With `lane_key: <expr>` (a `when`-style expression over the item's data, e.g. `data.input.device`)
+each value is its own lane, `NAME=value`: one lane per phone or login, so a fleet grows by data, not by new blocks; an
+item with no value falls back to the shared `NAME` lane. A route whose `to` is a list forks the item, one child per branch, each carrying the data so far.
 
 **Batching** is the opposite: one step handles many things in one go (one search that finds twenty people, one
 inbox read that answers ten mails) and answers with a list. The record script sees the whole list once; an `each:`
