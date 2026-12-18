@@ -91,9 +91,20 @@ A worker hands its check script exactly what the check needs: each fact with the
 its row id; a computed number with its inputs). The check only verifies that proof, looking where it points; it
 never searches for where a claim might come from. Missing or wrong proof fails the answer, which is retried.
 
+## Step profiles (first slice, built)
+
+A block may name `use: <profile>`; the engine reads `profiles/<profile>.yaml` and the keys written in `block.yaml`
+override it, each key replaced whole. A missing key means off, so a block without `use:` runs exactly as before.
+Paths are relative to the workflow repo (the flows home). Three keys work so far:
+
+- `output`: the answer's JSON Schema, passed as `--json-schema`; the answer is read from `structured_output`.
+- `context: {prompt: file, dirs: [...]}`: `--append-system-prompt-file` and one `--add-dir` per folder. Missing files are config errors.
+- `done: <command>`: runs after the answer passes its format and check, before the reviewer, in the workflow repo,
+  with `{out, data, work}` on stdin and `FLOW_WORK` set to the item's work folder. Nonzero = not done: its output goes back to the worker and the step retries.
+
 ## Planned: step profiles on the Claude Code surface
 
-Decided 2026-11-28: Flow builds on plain Claude Code (`claude -p`, Reza's subscription) plus the Agent SDK, not a third-party framework. Each workflow step gets a **profile**: one file that picks exactly which parts of the surface below that step runs with. Claude may propose profile edits; they land only with Reza's approval (bin/work).
+Decided 2026-11-28: Flow builds on plain Claude Code (`claude -p`, Reza's subscription) plus the Agent SDK, not a third-party framework. Each workflow step gets a **profile**: one file that picks exactly which parts of the surface below that step runs with. Claude may propose profile edits; they merge only with Reza's approval (bin/work).
 
 What Claude Code exposes, and how a step selects it:
 
