@@ -541,7 +541,7 @@ def route(wf, st, out):
                     key = str(el.get("key")) if isinstance(el, dict) and el.get("key") not in (None, "") else "%s-%d" % (st["id"], i)
                     child = {"input": el, "batch": st["data"].get("input")}   # the batch's own input (flavor etc.) rides along
                     grp = {"id": st["id"], "index": i}
-                    if new_item(st["workflow"], el, key, r["to"], data=child, group=grp): spawned.append(safe_id(key))
+                    if new_item(st["workflow"], el, key, r["to"], data=child, group=grp, seq=child_seq(st, i)): spawned.append(safe_id(key))
                 event(st, "fan_out", to=r["to"], items=spawned)
                 return finish(st, "done")
         except Exception as e:
@@ -551,7 +551,7 @@ def route(wf, st, out):
             for branch in r["to"]:
                 if branch not in wf["steps"]: return stop(st, "routes to unknown step %r" % branch)
                 kid = new_item(st["workflow"], None, "%s.%s" % (st["id"], branch), branch, data=st["data"],
-                               group={"id": st["id"], "index": r["to"].index(branch)})
+                               group={"id": st["id"], "index": r["to"].index(branch)}, seq=child_seq(st, r["to"].index(branch)))
                 if kid: kids.append(kid["id"])
             event(st, "fork", to=r["to"], items=kids)
             return finish(st, "done")
@@ -643,9 +643,13 @@ def nudge_join(st):
 
 
 # ---------- items ----------
+def child_seq(parent, i): return parent.get("seq", time.time()) + (i + 1) * 1e-6   # just behind its parent, in order
+
 def safe_id(k): return "".join(c if c.isalnum() or c in "-_." else "_" for c in str(k))[:80].lstrip(".") or "item"
 
-def new_item(wfname, inp, key=None, step=None, data=None, group=None):
+def new_item(wfname, inp, key=None, step=None, data=None, group=None, seq=None):
+    """seq is the item's place in line (oldest first). A fan-out or fork child takes its parent's place, so work already
+    started finishes before newer work starts (2026-12-18: cut clips queued behind every newer item and never posted)."""
     wf = workflow(wfname)
     iid = safe_id(key) if key else time.strftime("%Y%m%d%H%M%S-") + uuid.uuid4().hex[:6]
     d = item_dir(wfname, iid)
@@ -653,7 +657,7 @@ def new_item(wfname, inp, key=None, step=None, data=None, group=None):
     os.makedirs(d, exist_ok=True)
     st = {"id": iid, "workflow": wfname, "step": step or wf["start"], "status": "ready", "attempt": 0,
           "steps_taken": 0, "feedback": None, "reason": None, "data": json.loads(json.dumps(data)) if data else {"input": inp},
-          "sessions": {}, "created": now(), "seq": time.time()}
+          "sessions": {}, "created": now(), "seq": time.time() if seq is None else seq}
     if group: st["group"] = group   # which fan-out or fork made it, for a later join
     save(st); event(st, "added"); return st
 
