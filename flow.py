@@ -690,9 +690,11 @@ def tick(wfname=None):
         try: fcntl.flock(wlock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError: return {"skipped": "another %s tick is running" % wfname}
     wfs, moved, bad = {}, 0, []
-    def wf_of(st):
-        if st["workflow"] not in wfs: wfs[st["workflow"]] = workflow(st["workflow"])
-        return wfs[st["workflow"]]
+    def wf_of(st):   # re-read when the file changes: a long tick must not run a workflow edit landed after it started
+        p = os.path.join(HOME, "workflows", st["workflow"] + ".yaml")   # (2026-12-18: a removed gate kept firing)
+        m = os.path.getmtime(p) if os.path.exists(p) else None
+        if st["workflow"] not in wfs or wfs[st["workflow"]][0] != m: wfs[st["workflow"]] = (m, workflow(st["workflow"]))
+        return wfs[st["workflow"]][1]
     for st in all_items(wfname, bad):
         if st["status"] == "running":
             try: recover(wf_of(st), st)
