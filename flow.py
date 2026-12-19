@@ -678,6 +678,36 @@ def lane_name(b, data):
     v = evaluate(b["lane_key"], None, data)
     return lane if isinstance(v, Missing) or v in (None, "") else "%s=%s" % (lane, v)
 
+def run_pool(wfname, lane_of, work):
+    """Run ready items through work() until nothing is ready or running; returns how many steps started."""
+    moved = 0
+    # A rolling pool: up to PARALLEL items run at once, and a freed slot is refilled at once, so one slow item never
+    # idles the rest (2026-12-18: one 10-minute footage step held 10 ready clipping items behind a batch join).
+    # One item per lane at a time, oldest first; keep going until nothing is ready or running.
+    running, finished, done = {}, set(), threading.Condition()   # running: item id -> (thread, lane)
+    def work_and_signal(st):
+        try: work(st)
+        finally:
+            with done: finished.add(st["id"]); done.notify_all()
+    while moved < 10000:
+        with done:
+            for iid in finished: running.pop(iid, None)
+            finished.clear()
+        busy = {lane for _, lane in running.values() if lane}
+        ready = sorted((s for s in all_items(wfname) if s["status"] == "ready" and s["id"] not in running),
+                       key=lambda s: (s.get("seq", 0), s["id"]))
+        for st in ready:
+            if len(running) >= PARALLEL: break
+            lane = lane_of(st)
+            if lane and lane in busy: continue
+            if lane: busy.add(lane)
+            t = threading.Thread(target=work_and_signal, args=(st,))
+            running[st["id"]] = (t, lane); moved += 1; t.start()
+        if not running: break
+        with done:
+            if not finished: done.wait(timeout=5)
+    return moved
+
 def tick(wfname=None):
     os.makedirs(RUNS, exist_ok=True)
     # A named tick touches only its own workflow: it shares the global lock and holds its workflow lock, so `tick apply`
@@ -706,20 +736,7 @@ def tick(wfname=None):
         try: run_step(wf_of(st), st)
         except ConfigError as e: stop(st, "config: %s" % e)
         except Exception as e: stop(st, "runner error: %s: %s" % (type(e).__name__, e))
-    for _ in range(10000):   # keep going until nothing is ready: a chain runs end to end in one tick
-        ready = sorted((s for s in all_items(wfname) if s["status"] == "ready"), key=lambda s: (s.get("seq", 0), s["id"]))
-        if not ready: break
-        batch, lanes = [], set()   # one item per lane, up to PARALLEL items in all; oldest first
-        for st in ready:
-            lane = lane_of(st)
-            if lane and lane in lanes: continue
-            if lane: lanes.add(lane)
-            batch.append(st)
-            if len(batch) >= PARALLEL: break
-        moved += len(batch)
-        threads = [threading.Thread(target=work, args=(st,)) for st in batch]
-        for t in threads: t.start()
-        for t in threads: t.join()
+    moved = run_pool(wfname, lane_of, work)
     res = {"steps_run": moved}
     if bad: res["unreadable"] = bad
     return res
