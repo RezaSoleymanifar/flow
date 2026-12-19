@@ -342,6 +342,12 @@ class FanOut(Base):
                 routes: [{to: end}]
         """)
 
+    def test_children_keep_their_parents_place_in_line(self):
+        """Work already started finishes first: fanned-out children run before an item added after their parent."""
+        self.add(key="night1", wf="follow"); time.sleep(0.01); self.add(key="night2", wf="follow")
+        self.script({"replies": [{"key": "t1"}, {"key": "t2"}]}, {}, {}, {"replies": []}); self.tick()
+        self.assertEqual([e["item"] for e in self.events("work")], ["night1", "t1", "t2", "night2"])
+
     def test_one_item_per_element_and_no_duplicates_on_rerun(self):
         found = {"replies": [{"key": "t1", "from": "A"}, {"key": "t2", "from": "B"}]}
         self.add(key="night1", wf="follow"); self.script(found, {}, {}); self.tick()
