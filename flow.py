@@ -45,7 +45,8 @@ settings ignore command-line allow rules: there the host's own policy and classi
 Before add, tick and run, flow syncs the engine's and FLOW_HOME's git repos with GitHub (FLOW_SYNC=0: off).
 Env: FLOW_HOME (default: ./flows or . of the folder you run it from, else this folder), FLOW_RUNS (item state, default FLOW_HOME/runs), FLOW_CLAUDE (command that
 runs claude, default "claude"; setup.sh points it at the sandboxed wrapper), FLOW_TIMEOUT (seconds per turn),
-FLOW_RECORD (folder: save every raw claude reply, to build test fixtures from real runs), FLOW_PARALLEL (items at once; default 2 per CPU core, max 32; 0 = no cap)
+FLOW_RECORD (folder: save every raw claude reply, to build test fixtures from real runs), FLOW_PARALLEL (items at once; default 2 per CPU core, max 32; 0 = no cap). Each worker turn gets FLOW_RUN
+("<workflow>: <step>") so what it calls can say which run asked
 a block with `lane: <name>` runs one item at a time in that lane, oldest first; `lane_key: <expr>` over the
 item's data makes one lane per value, e.g. one per device).
 
@@ -304,8 +305,9 @@ def usage_of(stdout):
     return {"in": (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0),
             "cached": u.get("cache_read_input_tokens") or 0, "out": u.get("output_tokens") or 0}
 
-def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=None, mcp_tools=None, mode=None, context=None):
-    """One headless turn. Returns (output_or_None, reason_or_None, session_id, cost). mcp_tools ({server: [tool, ...]})
+def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=None, mcp_tools=None, mode=None, context=None, run=None):
+    """One headless turn. run: "<workflow>: <step>", handed to the turn as FLOW_RUN so whatever it calls can name it
+    (an approval card's title, Reza 2026-12-18: headless runs otherwise name no one). Returns (output_or_None, reason_or_None, session_id, cost). mcp_tools ({server: [tool, ...]})
     narrows a server to the named tools; a server it does not name is allowed whole. mode: the block's permission_mode
     (default dontAsk: only the allowed tools run); "auto" lets Claude Code's own classifier and the host's managed
     policy decide, for hosts whose managed settings ignore command-line allow rules."""
@@ -324,7 +326,8 @@ def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=Non
     cmd += ["--resume", session] if resume else ["--session-id", session]
     global LAST_SECONDS, LAST_TOKENS; t0 = time.time(); LAST_TOKENS = {}
     try:
-        p = subprocess.run(cmd, cwd=cwd, input=msg, capture_output=True, text=True, timeout=TIMEOUT)
+        env = dict(os.environ, FLOW_RUN=run) if run else None
+        p = subprocess.run(cmd, cwd=cwd, input=msg, capture_output=True, text=True, timeout=TIMEOUT, env=env)
     except subprocess.TimeoutExpired:
         LAST_SECONDS = round(time.time() - t0, 2); return None, "the session timed out after %ss" % TIMEOUT, None, None
     except OSError as e:
@@ -508,7 +511,7 @@ def run_step(wf, st):
     sid = st["sessions"].get(st["step"])
     resuming = sid is not None
     run = lambda s, r: claude(worker_msg(b, st, r), b["output"], s, r, b["tools"], b.get("mcp"), b.get("model"), cwd, b.get("mcp_tools"), b.get("permission_mode"),
-                             b.get("context"))
+                             b.get("context"), "%s: %s" % (st["workflow"], st["step"]))
     out, reason, got, cost = run(sid or str(uuid.uuid4()), resuming)
     if resuming and session_lost(reason):   # the session file is gone: start this step over in a fresh one
         event(st, "session_lost", session=sid); del st["sessions"][st["step"]]; resuming = False
