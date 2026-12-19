@@ -19,6 +19,12 @@ class Routing(Base):
         self.assertIn('"name":"Sam"', self.calls()[0]["msg"])
         self.assertIn('"intent":"reply"', self.calls()[2]["msg"])        # the next step sees earlier answers
 
+    def test_a_worker_turn_knows_its_run_and_a_judge_turn_does_not(self):
+        # FLOW_RUN names the run to whatever the turn calls (an approval card's title, Reza 2026-12-18)
+        self.add(); self.script(GOOD, PASS, SENT); self.tick()
+        self.assertEqual(self.calls()[0]["flow_run"], "%s: draft" % self.state("i1")["workflow"])
+        self.assertIsNone(self.calls()[1]["flow_run"])
+
     def test_condition_sends_to_another_branch(self):
         self.add(); self.script({"intent": "decline", "text": "no thanks"}, PASS, {}); self.tick()
         self.assertEqual((self.state("i1")["step"], self.state("i1")["status"]), ("archive", "done"))

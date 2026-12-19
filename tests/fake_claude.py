@@ -61,7 +61,7 @@ with open(os.path.join(D, "calls.jsonl"), "a") as log:
                           "tools": args.get("--tools"), "allowed": args.get("--allowedTools"), "model": args.get("--model"),
                           "mcp": args.get("--mcp-config"), "permission": args.get("--permission-mode"),
                           "schema": json.loads(args.get("--json-schema") or "null"), "cwd": os.getcwd(), "system": args.get("--system-prompt"),
-                          "append_file": args.get("--append-system-prompt-file"), "add_dirs": args.get("--add-dir"), "argv": a,
+                          "append_file": args.get("--append-system-prompt-file"), "add_dirs": args.get("--add-dir"), "argv": a, "flow_run": os.environ.get("FLOW_RUN"),
                           "history": len(history) if os.path.exists(spath) else None}) + "\n")
 
 
