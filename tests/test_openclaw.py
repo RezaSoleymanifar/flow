@@ -1,0 +1,124 @@
+"""The openclaw engine end to end (Reza 2026-12-21, OpenClaw migration Phase 3): whole workflows run with
+FLOW_ENGINE=openclaw, tool workers through a fake `openclaw agent --local` and judges through a fake
+chat-completions API, both answering from the same script as the fake claude."""
+import fcntl, json, os, sys, threading, unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from base import Base, GOOD, PASS, SENT, HERE
+
+MODELS = {"default": "openrouter/deepseek/deepseek-v4.1-flash", "opus": "openrouter/deepseek/deepseek-v4.1-flash",
+          "sonnet": "openrouter/deepseek/deepseek-v4.1-flash"}
+BASE_CFG = {"mcp": {"servers": {"box": {"url": "http://127.0.0.1:8421/mcp", "transport": "streamable-http",
+                                        "headers": {"Authorization": "Bearer ${BOX_GATEWAY_TOKEN}", "X-Box-Run": "${FLOW_RUN}"}},
+                                "other": {"url": "http://127.0.0.1:9/mcp", "transport": "streamable-http"}}},
+            "tools": {"deny": ["group:runtime", "gateway"]}}
+
+
+class Judge(BaseHTTPRequestHandler):
+    """A chat-completions API: answers the next scripted entry, logs the request like the fake CLIs do."""
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        D = self.server.fake
+        with open(os.path.join(D, "script.json"), "r+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX); script = json.load(f); ans = script.pop(0) if script else {}
+            f.seek(0); f.truncate(); json.dump(script, f)
+        with open(os.path.join(D, "calls.jsonl"), "a") as log:
+            log.write(json.dumps({"engine": "judge", "msg": body["messages"][-1]["content"], "messages": body["messages"],
+                                  "model": body["model"], "auth": self.headers.get("Authorization"),
+                                  "provider": body.get("provider"), "format": body.get("response_format"), "flow_run": None}) + "\n")
+        out = json.dumps({"choices": [{"message": {"role": "assistant", "content": json.dumps(ans)}}],
+                          "usage": {"prompt_tokens": 90, "completion_tokens": 9, "cost": 0.0001,
+                                    "prompt_tokens_details": {"cached_tokens": 40}}}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(out)
+
+    def log_message(self, format, *args): pass  # noqa: A002 (the base class's own parameter name)
+
+
+class OpenClawEngine(Base):
+    def setUp(self):
+        super().setUp()
+        self.srv = HTTPServer(("127.0.0.1", 0), Judge); self.srv.fake = self.fake
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        cfg = os.path.join(self.fake, "base.json")
+        with open(cfg, "w") as f: json.dump(BASE_CFG, f)
+        self.env.update(FLOW_ENGINE="openclaw", FLOW_OPENCLAW="%s %s" % (sys.executable, os.path.join(HERE, "fake_openclaw.py")),
+                        FLOW_OPENCLAW_CONFIG=cfg, FLOW_MODELS=json.dumps(MODELS), OPENROUTER_API_KEY="sk-test",
+                        FLOW_JUDGE_URL="http://127.0.0.1:%d/v1/chat/completions" % self.srv.server_port,
+                        FLOW_JUDGE_EXTRA=json.dumps({"provider": {"data_collection": "deny"}}))
+        # draft is a tool worker on the box server narrowed to two tools; send is a pure judge
+        self.block("draft", {"output": {"type": "object", "required": ["intent", "text"],
+                                        "properties": {"intent": {"type": "string"}, "text": {"type": "string"}}},
+                             "tools": ["Read"], "mcp": {"box": {"type": "http", "url": "ignored"}},
+                             "mcp_tools": {"box": ["jobs", "notifications"]}, "model": "opus",
+                             "check": "check.py", "review": "The text must be polite."},
+                   check="import json,sys\nd=json.load(sys.stdin)\n"
+                         "if '-' in d['out']['text']: print('no dashes allowed'); sys.exit(1)\n")
+
+    def tearDown(self):
+        self.srv.shutdown(); self.srv.server_close(); super().tearDown()
+
+    def test_a_workflow_runs_to_done_on_both_backends(self):
+        self.add(); self.script(GOOD, PASS, SENT); self.tick()
+        st = self.state("i1")
+        self.assertEqual((st["status"], st["step"], st["data"]["send"]), ("done", "send", SENT))
+        worker, review, judge = self.calls()
+        self.assertEqual([c["engine"] for c in self.calls()], ["openclaw", "judge", "judge"])
+        # the worker: the block's model through the alias map, its run named, the item in the prompt
+        self.assertEqual(worker["model"], "openrouter/deepseek/deepseek-v4.1-flash")
+        self.assertEqual(worker["flow_run"], "reply: draft")
+        self.assertIn('"name":"Sam"', worker["msg"]); self.assertIn('"required":["intent","text"]', worker["msg"])
+        # its pinned config: only its tools, only its server, narrowed to the named tools; the base deny kept
+        cfg = worker["config"]
+        self.assertEqual(cfg["tools"]["profile"], "coding")
+        deny = cfg["tools"]["deny"]
+        self.assertEqual(deny[:2], ["group:runtime", "gateway"])                     # the base deny kept first
+        for t in ("write", "edit", "apply_patch", "group:runtime", "group:web", "group:sessions", "cron"): self.assertIn(t, deny)
+        for t in ("read", "ls", "bundle-mcp"): self.assertNotIn(t, deny)
+        self.assertEqual(set(cfg["mcp"]["servers"]), {"box"})
+        self.assertEqual(cfg["mcp"]["servers"]["box"]["toolFilter"], {"include": ["jobs", "notifications"]})
+        self.assertEqual(cfg["mcp"]["servers"]["box"]["headers"]["X-Box-Run"], "${FLOW_RUN}")
+        self.assertEqual(cfg["agents"]["defaults"]["workspace"], worker["cwd"])
+        # the judges: bare system prompt, schema as response format, key and provider routing sent, model id unprefixed
+        self.assertEqual(judge["model"], "deepseek/deepseek-v4.1-flash")
+        self.assertEqual(judge["auth"], "Bearer sk-test"); self.assertEqual(judge["provider"], {"data_collection": "deny"})
+        self.assertEqual(judge["format"]["json_schema"]["schema"]["required"], ["sent"])
+        self.assertEqual(judge["messages"][0]["role"], "system"); self.assertIn("polite", review["msg"])
+        # cost and tokens reach the report
+        work = self.events("work")[0]
+        self.assertEqual((work["cost"], work["tokens"]), (0.002, {"in": 100, "cached": 50, "out": 10}))
+        self.assertEqual(self.events("review")[0]["tokens"], {"in": 50, "cached": 40, "out": 9})
+
+    def test_a_failed_check_resumes_the_same_worker_session(self):
+        self.add(); self.script({"intent": "reply", "text": "hi - there"}, GOOD, PASS, SENT); self.tick()
+        w1, w2 = [c for c in self.calls() if c["engine"] == "openclaw"]
+        self.assertEqual(self.state("i1")["status"], "done")
+        self.assertEqual(w1["session_id"], w2["session_id"])
+        self.assertEqual((w1["history"], w2["history"]), (0, 2))         # the second turn sees the first
+        self.assertIn("no dashes allowed", w2["msg"])
+
+    def test_a_judge_retry_replays_its_history(self):
+        self.workflow("solo", "start: send\nsteps:\n  send:\n    block: send\n    routes: [{to: end}]\n")
+        self.block("send", {"output": {"type": "object", "required": ["sent"], "properties": {"sent": {"type": "boolean"}}}})
+        self.add(wf="solo"); self.script({"oops": 1}, SENT); self.tick()
+        first, second = self.calls()
+        self.assertEqual(self.state("i1")["status"], "done")
+        self.assertEqual(len(first["messages"]), 2)
+        self.assertEqual([m["role"] for m in second["messages"]], ["system", "user", "assistant", "user"])
+        self.assertIn('"oops"', second["messages"][2]["content"])
+
+    def test_a_block_that_needs_a_shell_is_refused(self):
+        self.block("draft", {"output": {"type": "object"}, "tools": ["Read", "Bash"]})
+        self.add(); self.script(GOOD); self.tick()
+        self.assertEqual(self.state("i1")["status"], "stuck")
+        self.assertIn("needs a shell", self.state("i1")["reason"])
+        self.assertEqual(self.calls(), [])
+
+    def test_a_done_item_leaves_no_session_copies(self):
+        self.add(); self.script(GOOD, PASS, SENT); self.tick()
+        runs = os.path.join(self.home, "runs")
+        self.assertEqual(os.listdir(os.path.join(runs, ".openclaw")), [])
+        self.assertEqual(os.listdir(os.path.join(runs, ".judges")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

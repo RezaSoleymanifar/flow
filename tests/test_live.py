@@ -1,4 +1,4 @@
-"""Live tests against real Claude, the same behaviors the fake stands in for. They spend real usage, so they only run
+"""Live tests against the real engine (Claude, or OpenClaw with FLOW_ENGINE=openclaw: the same tests, Reza 2026-12-21), the same behaviors the fake stands in for. They spend real usage, so they only run
 with FLOW_LIVE=1, using FLOW_CLAUDE (setup.sh's sandboxed wrapper by default after setup):
 
     FLOW_LIVE=1 FLOW_CLAUDE="sudo -n -u flowagent /usr/local/bin/flow-claude" python3 -m unittest tests.test_live
@@ -23,7 +23,7 @@ class Live(unittest.TestCase):
 
     def ask(self, msg, sid=None, resume=False, tools=(), schema=ANSWER):
         out, reason, got, _ = flow.claude(msg, schema, sid or str(uuid.uuid4()), resume, tools, cwd=self.cwd)
-        self.assertIsNone(reason, reason); return out, got
+        self.assertIsNone(reason, reason); assert out is not None; return out, got
 
     def test_structured_output_is_enforced(self):
         out, sid = self.ask("Reply with the answer 'pong'.")
@@ -73,6 +73,26 @@ class Live(unittest.TestCase):
         self.assertEqual(len(works), 3)
         print("\n3 parallel real items took %.1fs" % dt)
         shutil.rmtree(home); shutil.rmtree(runs)
+
+    def test_a_worker_gets_only_its_listed_tools(self):
+        target = os.path.join(self.cwd, "made.txt")
+        self.ask("Use a tool to create the file ./made.txt containing x, then answer 'done' or 'cannot'.", tools=["Read"])
+        self.assertFalse(os.path.exists(target), "a Read-only worker wrote a file")
+
+    def test_a_worker_resume_remembers(self):
+        word = "zephyr%d" % (uuid.uuid4().int % 1000)
+        _, sid = self.ask("Remember this codeword: %s. Answer 'ok'." % word, tools=["Read"])
+        out, _ = self.ask("What codeword did I give you? Put only the codeword in answer.", sid, resume=True, tools=["Read"])
+        self.assertIn(word, out["answer"])
+
+    @unittest.skipUnless(os.environ.get("FLOW_LIVE_MCP"), "set FLOW_LIVE_MCP=<server>:<read-only tool> to call one for real")
+    def test_a_worker_calls_a_real_mcp_tool(self):
+        server, tool = os.environ["FLOW_LIVE_MCP"].split(":")
+        out, reason, _, _ = flow.claude("Call the %s tool exactly once. Put in answer the number of items it listed, as digits." % tool,
+                                        ANSWER, str(uuid.uuid4()), False, (), {server: {}}, cwd=self.cwd,
+                                        mcp_tools={server: [tool]}, run="live: mcp")
+        self.assertIsNone(reason, reason); assert out is not None; self.assertTrue(out["answer"].strip().isdigit(), out)
+        self.assertGreater(int(out["answer"]), 0)
 
     @unittest.skipUnless(os.environ.get("FLOW_LIVE_SANDBOX") == "1", "set FLOW_LIVE_SANDBOX=1 after setup.sh")
     def test_sandbox_cannot_write_outside_its_folder(self):

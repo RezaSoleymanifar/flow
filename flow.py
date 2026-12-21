@@ -46,7 +46,8 @@ Before add, tick and run, flow syncs the engine's and FLOW_HOME's git repos with
 Env: FLOW_HOME (default: ./flows or . of the folder you run it from, else this folder), FLOW_RUNS (item state, default FLOW_HOME/runs), FLOW_CLAUDE (command that
 runs claude, default "claude"; setup.sh points it at the sandboxed wrapper), FLOW_TIMEOUT (seconds per turn),
 FLOW_RECORD (folder: save every raw claude reply, to build test fixtures from real runs), FLOW_PARALLEL (items at once; default 2 per CPU core, max 32; 0 = no cap). Each worker turn gets FLOW_RUN
-("<workflow>: <step>") so what it calls can say which run asked
+("<workflow>: <step>") so what it calls can say which run asked.
+FLOW_ENGINE=openclaw runs every turn on OpenClaw and an OpenAI-compatible judge API instead (see "openclaw engine")
 a block with `lane: <name>` runs one item at a time in that lane, oldest first; `lane_key: <expr>` over the
 item's data makes one lane per value, e.g. one per device).
 
@@ -59,7 +60,7 @@ arrival and can be approved any time, with whatever has arrived; without a gate 
 still arrive. Nobody is too late: a child arriving after its merge was approved or moved on opens the next round
 (ID.STEP-2, -3, ...), so you can stop whenever and continue from what is already done.
 """
-import ast, fcntl, json, os, re, shlex, subprocess, sys, tempfile, threading, time, uuid
+import ast, fcntl, json, os, re, shlex, shutil, subprocess, sys, tempfile, threading, time, uuid
 
 import yaml
 import jsonschema
@@ -306,7 +307,14 @@ def usage_of(stdout):
             "cached": u.get("cache_read_input_tokens") or 0, "out": u.get("output_tokens") or 0}
 
 def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=None, mcp_tools=None, mode=None, context=None, run=None):
-    """One headless turn. run: "<workflow>: <step>", handed to the turn as FLOW_RUN so whatever it calls can name it
+    """One headless turn on the engine FLOW_ENGINE names (claude_cli's contract, documented there)."""
+    if ENGINE == "openclaw":   # same contract, other engine (Reza 2026-12-21: Claude ends Jan 2)
+        if not tools and not mcp: return judge_call(msg, schema, session, resume, model)
+        return openclaw_turn(msg, schema, session, resume, tools, mcp, model, cwd, mcp_tools, context, run)
+    return claude_cli(msg, schema, session, resume, tools, mcp, model, cwd, mcp_tools, mode, context, run)
+
+def claude_cli(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=None, mcp_tools=None, mode=None, context=None, run=None):
+    """One headless Claude Code turn. run: "<workflow>: <step>", handed to the turn as FLOW_RUN so whatever it calls can name it
     (an approval card's title, Reza 2026-12-18: headless runs otherwise name no one). Returns (output_or_None, reason_or_None, session_id, cost). mcp_tools ({server: [tool, ...]})
     narrows a server to the named tools; a server it does not name is allowed whole. mode: the block's permission_mode
     (default dontAsk: only the allowed tools run); "auto" lets Claude Code's own classifier and the host's managed
@@ -340,6 +348,148 @@ def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=Non
 def session_lost(reason):
     r = (reason or "").lower()
     return "no conversation found" in r or "session not found" in r
+
+
+# ---------- openclaw engine (FLOW_ENGINE=openclaw) ----------
+# The same one-turn contract as claude() on two backends (Reza 2026-12-21, OpenClaw migration Phase 3):
+# - a pure judge (no tools, no mcp) is one chat-completions call (OpenAI-compatible, OpenRouter by default) with a
+#   json_schema response format. The API is stateless, so flow keeps each judge session's messages itself
+#   (RUNS/.judges/<session>.json) and replays them on resume, the standard chat-history pattern.
+# - a tool worker is one embedded OpenClaw turn (`openclaw agent --local --session-id`) on its own state home
+#   (RUNS/.openclaw/<session>, OPENCLAW_STATE_DIR) and a config pinned for this block (OPENCLAW_CONFIG_PATH): the base
+#   config FLOW_OPENCLAW_CONFIG (providers, MCP servers, headers) narrowed to the block's tools and servers. OpenClaw
+#   keeps the session there, so a resume is a real resume. No raw shell: a block asking for Bash is refused until a
+#   sandboxed runner exists (plan Phase 0).
+# Env: FLOW_ENGINE, FLOW_OPENCLAW (command), FLOW_OPENCLAW_CONFIG, FLOW_MODELS (JSON: block model name -> provider/model;
+# "default" for blocks that name none), FLOW_JUDGE_URL, FLOW_JUDGE_KEY_ENV (env var holding the key, default
+# OPENROUTER_API_KEY), FLOW_JUDGE_EXTRA (JSON merged into every judge request, e.g. provider routing).
+ENGINE = os.environ.get("FLOW_ENGINE", "claude")
+OPENCLAW = shlex.split(os.environ.get("FLOW_OPENCLAW", "openclaw"))
+JUDGE_URL = os.environ.get("FLOW_JUDGE_URL", "https://openrouter.ai/api/v1/chat/completions")
+# Claude Code tool names in block files -> OpenClaw tool ids. Bash maps to nothing on purpose (refused below).
+# What OpenClaw's `coding` profile offers besides MCP servers (docs gateway/config-tools/tool-policy, 2026.12.16).
+CODING_EXTRAS = ["ls", "read", "write", "edit", "apply_patch", "group:runtime", "group:web", "group:sessions", "group:github",
+                 "group:memory", "group:agents", "group:media", "cron", "gateway", "theme"]
+TOOL_MAP = {"Read": ["read", "ls"], "Glob": ["ls"], "Grep": ["read", "ls"], "Write": ["write"], "Edit": ["edit"]}
+
+def model_id(model):
+    """A block's model name (opus, sonnet, haiku or a full provider/model id) -> provider/model, via FLOW_MODELS."""
+    m = json.loads(os.environ.get("FLOW_MODELS") or "{}")
+    return m.get(model or "default") or model or m.get("default")
+
+def schema_note(schema):
+    return "\n\nAnswer only with one JSON object that matches this JSON schema, no other text:\n" + compact(schema)
+
+def parse_json_text(txt, schema):
+    txt = (txt or "").strip()
+    if txt.startswith("```"): txt = txt.strip("`").split("\n", 1)[-1].strip()
+    try: out = json.loads(txt)
+    except ValueError:
+        i, j = txt.find("{"), txt.rfind("}")   # a model may wrap the object in a sentence
+        try: out = json.loads(txt[i:j + 1]) if 0 <= i < j else None
+        except ValueError: out = None
+        if out is None: return None, "the answer was not JSON in the required format"
+    try: jsonschema.validate(out, schema)
+    except jsonschema.ValidationError as e: return None, "the answer broke the required format: %s" % e.message
+    return out, None
+
+def judge_call(msg, schema, session, resume, model):
+    """One stateless chat-completions turn; history replayed from RUNS/.judges. Returns claude()'s 4-tuple."""
+    import urllib.request, urllib.error
+    global LAST_SECONDS, LAST_TOKENS; t0 = time.time(); LAST_TOKENS = {}
+    hist = os.path.join(RUNS, ".judges", session + ".json")
+    if resume:
+        try:
+            with open(hist) as f: msgs = json.load(f)
+        except (OSError, ValueError): return None, "session not found: %s" % session, None, None
+    else: msgs = [{"role": "system", "content": BARE_SYSTEM}]
+    msgs = msgs + [{"role": "user", "content": msg + schema_note(schema)}]
+    mid = (model_id(model) or "").split("/", 1)[-1] if (model_id(model) or "").startswith("openrouter/") else model_id(model)
+    body = dict({"model": mid, "messages": msgs, "usage": {"include": True},
+                 "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}},
+                **json.loads(os.environ.get("FLOW_JUDGE_EXTRA") or "{}"))
+    key = os.environ.get(os.environ.get("FLOW_JUDGE_KEY_ENV") or "OPENROUTER_API_KEY") or ""
+    if not JUDGE_URL.startswith(("https://", "http://")): return None, "FLOW_JUDGE_URL must be http(s): %s" % JUDGE_URL, None, None
+    req = urllib.request.Request(JUDGE_URL, json.dumps(body).encode(), {"Content-Type": "application/json",   # noqa: S310 (scheme checked above)
+                                 "Authorization": "Bearer " + key})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r: d = json.loads(r.read())   # noqa: S310
+    except urllib.error.HTTPError as e:
+        LAST_SECONDS = round(time.time() - t0, 2)
+        return None, "judge API error %s: %s" % (e.code, e.read()[:300].decode("utf-8", "replace")), session, None
+    except (OSError, ValueError) as e:
+        LAST_SECONDS = round(time.time() - t0, 2); return None, "judge API unreachable: %s" % e, session, None
+    LAST_SECONDS = round(time.time() - t0, 2)
+    u = d.get("usage") or {}
+    cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+    LAST_TOKENS = {"in": (u.get("prompt_tokens") or 0) - cached, "cached": cached, "out": u.get("completion_tokens") or 0}
+    try: txt = d["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError): return None, "judge API gave no answer: %s" % compact(d)[:300], session, u.get("cost")
+    os.makedirs(os.path.dirname(hist), exist_ok=True)
+    write_json(hist, msgs + [{"role": "assistant", "content": txt}])
+    out, reason = parse_json_text(txt, schema)
+    return out, reason, session, u.get("cost")
+
+def openclaw_config(tools, mcp, mcp_tools, cwd):
+    """The base config narrowed to one block: only its tools, only its MCP servers (and only their named tools)."""
+    with open(os.environ["FLOW_OPENCLAW_CONFIG"]) as f: cfg = json.load(f)
+    base = (cfg.get("mcp") or {}).get("servers") or {}
+    servers = {}
+    for name, spec in (mcp or {}).items():
+        if name in base: s = dict(base[name])
+        elif spec.get("command"): s = {k: spec[k] for k in ("command", "args", "env") if k in spec}
+        else: s = {"url": spec["url"], "transport": "streamable-http", **({"headers": spec["headers"]} if spec.get("headers") else {})}
+        if name in (mcp_tools or {}): s["toolFilter"] = {"include": list(mcp_tools[name])}
+        servers[name] = s
+    cfg["mcp"] = {"servers": servers}
+    # OpenClaw's `coding` profile is the one that carries configured MCP servers (bundle-mcp); an explicit allow-list
+    # drops them (measured 2026-12-21). So: that profile, minus every built-in the block did not ask for.
+    keep = {t for name in tools or () for t in TOOL_MAP.get(name, [])}
+    pol = cfg.setdefault("tools", {}); pol["profile"] = "coding"
+    pol["deny"] = list(pol.get("deny") or []) + [t for t in CODING_EXTRAS if t not in keep] + (["bundle-mcp"] if not servers else [])
+    d = cfg.setdefault("agents", {}).setdefault("defaults", {}); d["workspace"] = cwd
+    return cfg
+
+def openclaw_turn(msg, schema, session, resume, tools, mcp, model, cwd, mcp_tools, context, run):
+    """One embedded OpenClaw turn for a tool worker. Returns claude()'s 4-tuple."""
+    global LAST_SECONDS, LAST_TOKENS; t0 = time.time(); LAST_TOKENS = {}
+    if "Bash" in (tools or ()):
+        return None, "this block needs a shell (Bash); the openclaw engine gives workers none until a sandboxed runner exists", None, None
+    sdir = os.path.join(RUNS, ".openclaw", session)
+    if resume and not os.path.isdir(sdir): return None, "session not found: %s" % session, None, None
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    cwd = cwd or sdir
+    cfg_path = os.path.join(sdir, "openclaw.json"); write_json(cfg_path, openclaw_config(tools, mcp, mcp_tools, cwd))
+    if not resume and context and context.get("prompt"):
+        with open(context["prompt"]) as f: msg = f.read().rstrip() + "\n\n" + msg
+    cmd = OPENCLAW + ["agent", "--local", "--json", "--session-id", session, "--timeout", str(TIMEOUT), "--message-file", "-"]
+    if model_id(model): cmd += ["--model", model_id(model)]
+    env = dict(os.environ, OPENCLAW_STATE_DIR=sdir, OPENCLAW_CONFIG_PATH=cfg_path, FLOW_RUN=run or "")
+    try: p = subprocess.run(cmd, cwd=cwd, input=msg + schema_note(schema), capture_output=True, text=True, timeout=TIMEOUT + 60, env=env)
+    except subprocess.TimeoutExpired:
+        LAST_SECONDS = round(time.time() - t0, 2); return None, "the session timed out after %ss" % TIMEOUT, session, None
+    except OSError as e:
+        LAST_SECONDS = round(time.time() - t0, 2); return None, "could not start openclaw: %s" % e, None, None
+    LAST_SECONDS = round(time.time() - t0, 2)
+    record(cmd, p, msg)
+    return parse_openclaw(p.stdout, p.returncode, p.stderr, schema, session)
+
+def parse_openclaw(stdout, returncode, stderr, schema, session):
+    """`openclaw agent --local --json` output -> claude()'s 4-tuple. Pure, so fixtures can test it."""
+    global LAST_TOKENS
+    try: d = json.loads(stdout)
+    except ValueError: return None, "openclaw gave no JSON (exit %s): %s" % (returncode, (stderr or stdout or "")[-400:]), session, None
+    if not isinstance(d, dict): return None, "openclaw gave an unexpected reply", session, None
+    meta = (d.get("meta") or {}).get("agentMeta") or {}
+    u = meta.get("usage") or {}
+    cost = (u.get("cost") or {}).get("total")
+    LAST_TOKENS = {"in": u.get("input") or 0, "cached": u.get("cacheRead") or 0, "out": u.get("output") or 0} if u else {}
+    if d.get("ok") is False or d.get("error") or returncode:
+        e = d.get("error") or {}
+        return None, "openclaw error: %s" % ((e.get("message") if isinstance(e, dict) else e) or "exit %s" % returncode), session, cost
+    txt = "\n".join(p.get("text") or "" for p in d.get("payloads") or [] if isinstance(p, dict)).strip()
+    out, reason = parse_json_text(txt, schema)
+    return out, reason, session, cost
 
 
 # ---------- one step ----------
@@ -417,8 +567,10 @@ def review(b, out, st, cwd):
            % (b["review"], compact(item), compact(answer)))
     sid = str(uuid.uuid4())    # always a fresh session: the reviewer never shares history with the worker
     verdict, err, _, cost = claude(msg, REVIEW_SCHEMA, sid, False, model=b.get("review_model"), cwd=cwd)
+    try: os.remove(os.path.join(RUNS, ".judges", sid + ".json"))   # a review never resumes; keep no copy
+    except OSError: pass
     event(st, "review", session=sid, passed=bool(verdict and verdict["pass"]), cost=cost, seconds=LAST_SECONDS, tokens=LAST_TOKENS, error=err)
-    if err: return "the reviewer could not answer: " + err
+    if err or not verdict: return "the reviewer could not answer: " + (err or "no verdict")
     return None if verdict["pass"] else "reviewer: " + verdict["notes"]
 
 def worker_msg(b, st, resuming):
@@ -578,6 +730,10 @@ def forget_sessions(st):
     for sid in (st.get("sessions") or {}).values():
         try: os.remove(os.path.join(base, "%s.jsonl" % sid))
         except (OSError, TypeError): pass
+        if ENGINE == "openclaw" and isinstance(sid, str) and re.match(r"^[0-9A-Za-z-]+$", sid):   # the openclaw engine's copies
+            shutil.rmtree(os.path.join(RUNS, ".openclaw", sid), ignore_errors=True)
+            try: os.remove(os.path.join(RUNS, ".judges", sid + ".json"))
+            except OSError: pass
 
 def finish(st, status):
     st["status"] = status; event(st, status); save(st)
