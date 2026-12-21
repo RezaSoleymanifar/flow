@@ -375,7 +375,8 @@ TOOL_MAP = {"Read": ["read", "ls"], "Glob": ["ls"], "Grep": ["read", "ls"], "Wri
 def model_id(model):
     """A block's model name (opus, sonnet, haiku or a full provider/model id) -> provider/model, via FLOW_MODELS."""
     m = json.loads(os.environ.get("FLOW_MODELS") or "{}")
-    return m.get(model or "default") or model or m.get("default")
+    if model and model not in m and "/" not in model: model = None   # a name the map does not know (an old engine's
+    return m.get(model or "default") or model or m.get("default")    # model id, e.g. claude-fable-5-2) runs on the default
 
 def schema_note(schema):
     return "\n\nAnswer only with one JSON object that matches this JSON schema, no other text:\n" + compact(schema)
