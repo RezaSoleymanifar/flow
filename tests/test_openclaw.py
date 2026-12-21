@@ -88,6 +88,13 @@ class OpenClawEngine(Base):
         self.assertEqual((work["cost"], work["tokens"]), (0.002, {"in": 100, "cached": 50, "out": 10}))
         self.assertEqual(self.events("review")[0]["tokens"], {"in": 50, "cached": 40, "out": 9})
 
+    def test_a_model_name_the_map_does_not_know_runs_on_the_default(self):
+        self.block("draft", {"output": {"type": "object"}, "review": "Be polite.", "review_model": "claude-fable-5-2"})
+        self.workflow("solo", "start: draft\nsteps:\n  draft:\n    block: draft\n    routes: [{to: end}]\n")
+        self.add(wf="solo"); self.script({}, PASS); self.tick()
+        self.assertEqual(self.state("i1")["status"], "done")
+        self.assertEqual([c["model"] for c in self.calls()], ["deepseek/deepseek-v4.1-flash"] * 2)
+
     def test_a_failed_check_resumes_the_same_worker_session(self):
         self.add(); self.script({"intent": "reply", "text": "hi - there"}, GOOD, PASS, SENT); self.tick()
         w1, w2 = [c for c in self.calls() if c["engine"] == "openclaw"]
