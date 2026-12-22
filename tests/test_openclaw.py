@@ -83,6 +83,7 @@ class OpenClawEngine(Base):
         self.assertEqual(judge["auth"], "Bearer sk-test"); self.assertEqual(judge["provider"], {"data_collection": "deny"})
         self.assertEqual(judge["format"]["json_schema"]["schema"]["required"], ["sent"])
         self.assertEqual(judge["messages"][0]["role"], "system"); self.assertIn("polite", review["msg"])
+        self.assertIn("list EVERY problem", review["msg"])   # one review names them all (mail, Dec 21: one per review ran out the retries)
         # cost and tokens reach the report
         work = self.events("work")[0]
         self.assertEqual((work["cost"], work["tokens"]), (0.002, {"in": 100, "cached": 50, "out": 10}))

@@ -564,7 +564,9 @@ def review(b, out, st, cwd):
         item, answer = view.get("item", item), view.get("answer", answer)
     msg = ("You are reviewing another agent's work. You did not do it. Judge it only against the rubric.\n\n"
            "## Rubric\n%s\n\n## The item\n%s\n\n## The answer to review\n%s\n\n"
-           "Return pass (true or false) and notes. If it fails, the notes must say exactly what to fix."
+           "Return pass (true or false) and notes. If it fails, the notes must list EVERY problem in the answer, not only the "
+           "first, each with exactly what to fix: the worker gets one retry per review, so a problem left unnamed now "
+           "costs a whole retry later."
            % (b["review"], compact(item), compact(answer)))
     sid = str(uuid.uuid4())    # always a fresh session: the reviewer never shares history with the worker
     verdict, err, _, cost = claude(msg, REVIEW_SCHEMA, sid, False, model=b.get("review_model"), cwd=cwd)
