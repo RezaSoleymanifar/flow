@@ -23,7 +23,9 @@ class Judge(BaseHTTPRequestHandler):
             fcntl.flock(f, fcntl.LOCK_EX); script = json.load(f); ans = script.pop(0) if script else {}
             f.seek(0); f.truncate(); json.dump(script, f)
         with open(os.path.join(D, "calls.jsonl"), "a") as log:
-            log.write(json.dumps({"engine": "judge", "msg": body["messages"][-1]["content"], "messages": body["messages"],
+            log.write(json.dumps({"engine": "gateway" if self.path.startswith("/gw/") else "judge",
+                                  "session_key": self.headers.get("x-openclaw-session-key"), "agent_model": self.headers.get("x-openclaw-model"),
+                                  "msg": body["messages"][-1]["content"], "messages": body["messages"],
                                   "model": body["model"], "auth": self.headers.get("Authorization"),
                                   "provider": body.get("provider"), "format": body.get("response_format"), "flow_run": None}) + "\n")
         out = json.dumps({"choices": [{"message": {"role": "assistant", "content": json.dumps(ans)}}],
@@ -95,6 +97,24 @@ class OpenClawEngine(Base):
         self.add(wf="solo"); self.script({}, PASS); self.tick()
         self.assertEqual(self.state("i1")["status"], "done")
         self.assertEqual([c["model"] for c in self.calls()], ["deepseek/deepseek-v4.1-flash"] * 2)
+
+    def test_a_gateway_served_worker_is_an_http_call_and_resumes_its_session(self):
+        # a worker with only gateway-served MCP servers and no built-in tools runs on the running gateway: no process
+        port = self.srv.server_port
+        self.env.update(FLOW_OPENCLAW_GATEWAY="http://127.0.0.1:%d/gw/v1/chat/completions" % port, OPENCLAW_GATEWAY_TOKEN="gw-test")   # noqa: S106 (a test value)
+        self.block("send", {"output": {"type": "object", "required": ["sent"], "properties": {"sent": {"type": "boolean"}}},
+                            "mcp": {"box": {"type": "http", "url": "ignored"}}, "model": "sonnet", "check": "check.py"},
+                   check="import json,sys\nd=json.load(sys.stdin)\nsys.exit(0 if d['out']['sent'] else (print('not sent') or 1))\n")
+        self.add(); self.script(GOOD, PASS, {"sent": False}, SENT); self.tick()
+        self.assertEqual(self.state("i1")["status"], "done")
+        self.assertEqual([c["engine"] for c in self.calls()], ["openclaw", "judge", "gateway", "gateway"])   # draft has Read: still a process
+        g1, g2 = self.calls()[2:]
+        self.assertEqual(g1["model"], "openclaw/flow"); self.assertEqual(g1["agent_model"], "openrouter/deepseek/deepseek-v4.1-flash")
+        self.assertEqual(g1["auth"], "Bearer gw-test")
+        self.assertTrue(g1["session_key"].startswith("flow-reply-send-"))
+        self.assertEqual(g1["session_key"], g2["session_key"])                # the retry resumes the gateway's session
+        self.assertIn("not sent", g2["msg"])
+        self.assertEqual(os.listdir(os.path.join(self.home, "runs", ".gateway")), [])   # done: no marker left
 
     def test_a_failed_check_resumes_the_same_worker_session(self):
         self.add(); self.script({"intent": "reply", "text": "hi - there"}, GOOD, PASS, SENT); self.tick()
