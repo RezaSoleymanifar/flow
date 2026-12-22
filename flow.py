@@ -310,6 +310,7 @@ def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=Non
     """One headless turn on the engine FLOW_ENGINE names (claude_cli's contract, documented there)."""
     if ENGINE == "openclaw":   # same contract, other engine (Reza 2026-12-21: Claude ends Jan 2)
         if not tools and not mcp: return judge_call(msg, schema, session, resume, model)
+        if gateway_serves(tools, mcp): return gateway_turn(msg, schema, session, resume, model, context, run)
         return openclaw_turn(msg, schema, session, resume, tools, mcp, model, cwd, mcp_tools, context, run)
     return claude_cli(msg, schema, session, resume, tools, mcp, model, cwd, mcp_tools, mode, context, run)
 
@@ -360,6 +361,9 @@ def session_lost(reason):
 #   config FLOW_OPENCLAW_CONFIG (providers, MCP servers, headers) narrowed to the block's tools and servers. OpenClaw
 #   keeps the session there, so a resume is a real resume. No raw shell: a block asking for Bash is refused until a
 #   sandboxed runner exists (plan Phase 0).
+# - a tool worker that needs no built-in tool and only MCP servers the running gateway serves (FLOW_OPENCLAW_GATEWAY_SERVERS,
+#   default box) is one HTTP call to that gateway's OpenAI-compatible endpoint instead (FLOW_OPENCLAW_GATEWAY,
+#   FLOW_OPENCLAW_AGENT, OPENCLAW_GATEWAY_TOKEN): no process of its own (an embedded turn costs 0.5-0.75 GB; Reza 2026-12-21).
 # Env: FLOW_ENGINE, FLOW_OPENCLAW (command), FLOW_OPENCLAW_CONFIG, FLOW_MODELS (JSON: block model name -> provider/model;
 # "default" for blocks that name none), FLOW_JUDGE_URL, FLOW_JUDGE_KEY_ENV (env var holding the key, default
 # OPENROUTER_API_KEY), FLOW_JUDGE_EXTRA (JSON merged into every judge request, e.g. provider routing).
@@ -394,10 +398,57 @@ def parse_json_text(txt, schema):
     except jsonschema.ValidationError as e: return None, "the answer broke the required format: %s" % e.message
     return out, None
 
+def post_chat(url, body, headers, what, t0):
+    """POST one chat-completions request. Returns (answer text, usage, error); sets LAST_SECONDS and LAST_TOKENS."""
+    import urllib.request, urllib.error
+    global LAST_SECONDS, LAST_TOKENS
+    if not url.startswith(("https://", "http://")): return None, {}, "%s URL must be http(s): %s" % (what, url)
+    req = urllib.request.Request(url, json.dumps(body).encode(), dict({"Content-Type": "application/json"}, **headers))   # noqa: S310 (scheme checked above)
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r: d = json.loads(r.read())   # noqa: S310
+    except urllib.error.HTTPError as e:
+        LAST_SECONDS = round(time.time() - t0, 2)
+        return None, {}, "%s error %s: %s" % (what, e.code, e.read()[:300].decode("utf-8", "replace"))
+    except (OSError, ValueError) as e:
+        LAST_SECONDS = round(time.time() - t0, 2); return None, {}, "%s unreachable: %s" % (what, e)
+    LAST_SECONDS = round(time.time() - t0, 2)
+    u = d.get("usage") or {}
+    cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+    LAST_TOKENS = {"in": (u.get("prompt_tokens") or 0) - cached, "cached": cached, "out": u.get("completion_tokens") or 0}
+    try: return d["choices"][0]["message"]["content"], u, None
+    except (KeyError, IndexError, TypeError): return None, u, "%s gave no answer: %s" % (what, compact(d)[:300])
+
+def gateway_serves(tools, mcp):
+    """A worker the running OpenClaw gateway can do as a plain HTTP call (no process of its own, Reza 2026-12-21: each
+    embedded turn cost 0.5-0.75 GB): no built-in tools, and only MCP servers the gateway itself serves."""
+    if not os.environ.get("FLOW_OPENCLAW_GATEWAY") or tools: return False
+    served = set((os.environ.get("FLOW_OPENCLAW_GATEWAY_SERVERS") or "box").split(","))
+    return bool(mcp) and set(mcp) <= served
+
+def gateway_turn(msg, schema, session, resume, model, context, run):
+    """One agent turn on the running OpenClaw gateway's OpenAI-compatible endpoint (FLOW_OPENCLAW_GATEWAY), as the
+    agent FLOW_OPENCLAW_AGENT (default openclaw/flow). The gateway keeps the session (x-openclaw-session-key), so a
+    resume is a real resume; flow keeps a marker per session to know one exists. Returns claude()'s 4-tuple."""
+    global LAST_TOKENS; t0 = time.time(); LAST_TOKENS = {}
+    mark = os.path.join(RUNS, ".gateway", session)
+    if resume and not os.path.exists(mark): return None, "session not found: %s" % session, None, None
+    if not resume and context and context.get("prompt"):
+        with open(context["prompt"]) as f: msg = f.read().rstrip() + "\n\n" + msg
+    slug = re.sub(r"[^a-z0-9]+", "-", (run or "").lower()).strip("-")[:60]
+    headers = {"Authorization": "Bearer " + (os.environ.get("OPENCLAW_GATEWAY_TOKEN") or ""),
+               "x-openclaw-session-key": "flow-%s-%s" % (slug or "run", session)}   # the run named in the key, for approval cards
+    if model_id(model): headers["x-openclaw-model"] = model_id(model)
+    body = {"model": os.environ.get("FLOW_OPENCLAW_AGENT") or "openclaw/flow", "messages": [{"role": "user", "content": msg + schema_note(schema)}]}
+    txt, u, err = post_chat(os.environ["FLOW_OPENCLAW_GATEWAY"], body, headers, "OpenClaw gateway", t0)
+    if err: return None, err, session, None
+    os.makedirs(os.path.dirname(mark), exist_ok=True)
+    with open(mark, "w") as f: f.write(headers["x-openclaw-session-key"])
+    out, reason = parse_json_text(txt, schema)
+    return out, reason, session, u.get("cost")
+
 def judge_call(msg, schema, session, resume, model):
     """One stateless chat-completions turn; history replayed from RUNS/.judges. Returns claude()'s 4-tuple."""
-    import urllib.request, urllib.error
-    global LAST_SECONDS, LAST_TOKENS; t0 = time.time(); LAST_TOKENS = {}
+    global LAST_TOKENS; t0 = time.time(); LAST_TOKENS = {}
     hist = os.path.join(RUNS, ".judges", session + ".json")
     if resume:
         try:
@@ -410,22 +461,8 @@ def judge_call(msg, schema, session, resume, model):
                  "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}},
                 **json.loads(os.environ.get("FLOW_JUDGE_EXTRA") or "{}"))
     key = os.environ.get(os.environ.get("FLOW_JUDGE_KEY_ENV") or "OPENROUTER_API_KEY") or ""
-    if not JUDGE_URL.startswith(("https://", "http://")): return None, "FLOW_JUDGE_URL must be http(s): %s" % JUDGE_URL, None, None
-    req = urllib.request.Request(JUDGE_URL, json.dumps(body).encode(), {"Content-Type": "application/json",   # noqa: S310 (scheme checked above)
-                                 "Authorization": "Bearer " + key})
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r: d = json.loads(r.read())   # noqa: S310
-    except urllib.error.HTTPError as e:
-        LAST_SECONDS = round(time.time() - t0, 2)
-        return None, "judge API error %s: %s" % (e.code, e.read()[:300].decode("utf-8", "replace")), session, None
-    except (OSError, ValueError) as e:
-        LAST_SECONDS = round(time.time() - t0, 2); return None, "judge API unreachable: %s" % e, session, None
-    LAST_SECONDS = round(time.time() - t0, 2)
-    u = d.get("usage") or {}
-    cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
-    LAST_TOKENS = {"in": (u.get("prompt_tokens") or 0) - cached, "cached": cached, "out": u.get("completion_tokens") or 0}
-    try: txt = d["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError): return None, "judge API gave no answer: %s" % compact(d)[:300], session, u.get("cost")
+    txt, u, err = post_chat(JUDGE_URL, body, {"Authorization": "Bearer " + key}, "judge API", t0)
+    if err: return None, err, session, u.get("cost")
     os.makedirs(os.path.dirname(hist), exist_ok=True)
     write_json(hist, msgs + [{"role": "assistant", "content": txt}])
     out, reason = parse_json_text(txt, schema)
@@ -735,8 +772,9 @@ def forget_sessions(st):
         except (OSError, TypeError): pass
         if ENGINE == "openclaw" and isinstance(sid, str) and re.match(r"^[0-9A-Za-z-]+$", sid):   # the openclaw engine's copies
             shutil.rmtree(os.path.join(RUNS, ".openclaw", sid), ignore_errors=True)
-            try: os.remove(os.path.join(RUNS, ".judges", sid + ".json"))
-            except OSError: pass
+            for f in (os.path.join(RUNS, ".judges", sid + ".json"), os.path.join(RUNS, ".gateway", sid)):
+                try: os.remove(f)
+                except OSError: pass
 
 def finish(st, status):
     st["status"] = status; event(st, status); save(st)
