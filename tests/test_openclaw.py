@@ -105,18 +105,25 @@ class OpenClawEngine(Base):
         port = self.srv.server_port
         self.env.update(FLOW_OPENCLAW_GATEWAY="http://127.0.0.1:%d/gw/v1/chat/completions" % port, OPENCLAW_GATEWAY_TOKEN="gw-test")   # noqa: S106 (a test value)
         self.block("send", {"output": {"type": "object", "required": ["sent"], "properties": {"sent": {"type": "boolean"}}},
-                            "mcp": {"box": {"type": "http", "url": "ignored"}}, "model": "sonnet", "check": "check.py"},
+                            "mcp": {"box": {"type": "http", "url": "ignored"}}, "model": "sonnet", "agent": "worker", "check": "check.py"},
                    check="import json,sys\nd=json.load(sys.stdin)\nsys.exit(0 if d['out']['sent'] else (print('not sent') or 1))\n")
         self.add(); self.script(GOOD, PASS, {"sent": False}, SENT); self.tick()
         self.assertEqual(self.state("i1")["status"], "done")
         self.assertEqual([c["engine"] for c in self.calls()], ["openclaw", "judge", "gateway", "gateway"])   # draft has Read: still a process
         g1, g2 = self.calls()[2:]
-        self.assertEqual(g1["model"], "openclaw/flow"); self.assertEqual(g1["agent_model"], "openrouter/deepseek/deepseek-v4.1-flash")
+        self.assertEqual(g1["model"], "openclaw/worker"); self.assertEqual(g1["agent_model"], "openrouter/deepseek/deepseek-v4.1-flash")
         self.assertEqual(g1["auth"], "Bearer gw-test")
         self.assertTrue(g1["session_key"].startswith("flow-reply-send-"))
         self.assertEqual(g1["session_key"], g2["session_key"])                # the retry resumes the gateway's session
         self.assertIn("not sent", g2["msg"])
         self.assertEqual(os.listdir(os.path.join(self.home, "runs", ".gateway")), [])   # done: no marker left
+
+    def test_a_gateway_block_that_names_no_agent_says_so_and_calls_nothing(self):
+        self.env.update(FLOW_OPENCLAW_GATEWAY="http://127.0.0.1:%d/gw/v1/chat/completions" % self.srv.server_port)
+        self.block("send", {"output": {"type": "object"}, "mcp": {"box": {"type": "http", "url": "ignored"}}, "model": "sonnet"})
+        self.add(); self.script(GOOD, PASS); self.tick()
+        self.assertNotIn("gateway", [c["engine"] for c in self.calls()])
+        self.assertIn("names none", json.dumps(self.state("i1")))
 
     def test_a_refusal_that_passes_is_waited_out_and_costs_no_try(self):
         busy = {"__http": 402, "body": '{"error":{"metadata":{"reason":"in_flight_budget_exhausted"}}}'}
@@ -132,7 +139,7 @@ class OpenClawEngine(Base):
         port = self.srv.server_port
         self.env.update(FLOW_OPENCLAW_GATEWAY="http://127.0.0.1:%d/gw/v1/chat/completions" % port)
         self.block("send", {"output": {"type": "object", "required": ["sent"], "properties": {"sent": {"type": "boolean"}}},
-                            "mcp": {"box": {"type": "http", "url": "ignored"}}})
+                            "mcp": {"box": {"type": "http", "url": "ignored"}}, "agent": "worker"})
         self.add(); self.script(GOOD, PASS, {"__http": 500}, SENT); self.tick()
         self.assertEqual(self.state("i1")["status"], "done")
         self.assertIn("error 500", self.events("retry")[0]["reason"])   # the item's own retry decides, once
