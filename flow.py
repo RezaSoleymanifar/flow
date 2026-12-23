@@ -41,6 +41,7 @@ check and reviewer like any other answer. `external: worker` is the exception: t
 `mcp_tools: {server: [tool, ...]}` narrows an MCP server to those tools (default: the whole server).
 `permission_mode: auto` runs the worker in Claude Code's auto mode instead of dontAsk (for hosts whose managed
 settings ignore command-line allow rules: there the host's own policy and classifier decide).
+`agent: <id>` names the OpenClaw agent that does the block when it runs on the OpenClaw gateway (required there).
 
 Before add, tick and run, flow syncs the engine's and FLOW_HOME's git repos with GitHub (FLOW_SYNC=0: off).
 Env: FLOW_HOME (default: ./flows or . of the folder you run it from, else this folder), FLOW_RUNS (item state, default FLOW_HOME/runs), FLOW_CLAUDE (command that
@@ -306,11 +307,11 @@ def usage_of(stdout):
     return {"in": (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0),
             "cached": u.get("cache_read_input_tokens") or 0, "out": u.get("output_tokens") or 0}
 
-def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=None, mcp_tools=None, mode=None, context=None, run=None):
+def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=None, mcp_tools=None, mode=None, context=None, run=None, agent=None):
     """One headless turn on the engine FLOW_ENGINE names (claude_cli's contract, documented there)."""
     if ENGINE == "openclaw":   # same contract, other engine (Reza 2026-12-21: Claude ends Jan 2)
         if not tools and not mcp: return judge_call(msg, schema, session, resume, model)
-        if gateway_serves(tools, mcp): return gateway_turn(msg, schema, session, resume, model, context, run)
+        if gateway_serves(tools, mcp): return gateway_turn(msg, schema, session, resume, model, context, run, agent)
         return openclaw_turn(msg, schema, session, resume, tools, mcp, model, cwd, mcp_tools, context, run)
     return claude_cli(msg, schema, session, resume, tools, mcp, model, cwd, mcp_tools, mode, context, run)
 
@@ -363,7 +364,7 @@ def session_lost(reason):
 #   sandboxed runner exists (plan Phase 0).
 # - a tool worker that needs no built-in tool and only MCP servers the running gateway serves (FLOW_OPENCLAW_GATEWAY_SERVERS,
 #   default box) is one HTTP call to that gateway's OpenAI-compatible endpoint instead (FLOW_OPENCLAW_GATEWAY,
-#   FLOW_OPENCLAW_AGENT, OPENCLAW_GATEWAY_TOKEN): no process of its own (an embedded turn costs 0.5-0.75 GB; Reza 2026-12-21).
+#   OPENCLAW_GATEWAY_TOKEN), as the agent the block names (`agent:`): no process of its own (an embedded turn costs 0.5-0.75 GB; Reza 2026-12-21).
 # Env: FLOW_ENGINE, FLOW_OPENCLAW (command), FLOW_OPENCLAW_CONFIG, FLOW_MODELS (JSON: block model name -> provider/model;
 # "default" for blocks that name none), FLOW_JUDGE_URL, FLOW_JUDGE_KEY_ENV (env var holding the key, default
 # OPENROUTER_API_KEY), FLOW_JUDGE_EXTRA (JSON merged into every judge request, e.g. provider routing), FLOW_RETRY_WAITS
@@ -443,11 +444,12 @@ def gateway_serves(tools, mcp):
     served = set((os.environ.get("FLOW_OPENCLAW_GATEWAY_SERVERS") or "box").split(","))
     return bool(mcp) and set(mcp) <= served
 
-def gateway_turn(msg, schema, session, resume, model, context, run):
+def gateway_turn(msg, schema, session, resume, model, context, run, agent=None):
     """One agent turn on the running OpenClaw gateway's OpenAI-compatible endpoint (FLOW_OPENCLAW_GATEWAY), as the
-    agent FLOW_OPENCLAW_AGENT (default openclaw/flow). The gateway keeps the session (x-openclaw-session-key), so a
+    OpenClaw agent the block names (`agent:`). The gateway keeps the session (x-openclaw-session-key), so a
     resume is a real resume; flow keeps a marker per session to know one exists. Returns claude()'s 4-tuple."""
     global LAST_TOKENS; t0 = time.time(); LAST_TOKENS = {}
+    if not agent: return None, "this block runs on an OpenClaw agent but names none: add `agent: <id>` to its block.yaml", None, None
     mark = os.path.join(RUNS, ".gateway", session)
     if resume and not os.path.exists(mark): return None, "session not found: %s" % session, None, None
     if not resume and context and context.get("prompt"):
@@ -456,7 +458,7 @@ def gateway_turn(msg, schema, session, resume, model, context, run):
     headers = {"Authorization": "Bearer " + (os.environ.get("OPENCLAW_GATEWAY_TOKEN") or ""),
                "x-openclaw-session-key": "flow-%s-%s" % (slug or "run", session)}   # the run named in the key, for approval cards
     if model_id(model): headers["x-openclaw-model"] = model_id(model)
-    body = {"model": os.environ.get("FLOW_OPENCLAW_AGENT") or "openclaw/flow", "messages": [{"role": "user", "content": msg + schema_note(schema)}]}
+    body = {"model": "openclaw/" + agent, "messages": [{"role": "user", "content": msg + schema_note(schema)}]}
     txt, u, err = post_chat(os.environ["FLOW_OPENCLAW_GATEWAY"], body, headers, "OpenClaw gateway", t0)
     if err: return None, err, session, None
     os.makedirs(os.path.dirname(mark), exist_ok=True)
@@ -721,7 +723,7 @@ def run_step(wf, st):
     sid = st["sessions"].get(st["step"])
     resuming = sid is not None
     run = lambda s, r: claude(worker_msg(b, st, r), b["output"], s, r, b["tools"], b.get("mcp"), b.get("model"), cwd, b.get("mcp_tools"), b.get("permission_mode"),
-                             b.get("context"), "%s: %s" % (st["workflow"], st["step"]))
+                             b.get("context"), "%s: %s" % (st["workflow"], st["step"]), b.get("agent"))
     out, reason, got, cost = run(sid or str(uuid.uuid4()), resuming)
     if resuming and session_lost(reason):   # the session file is gone: start this step over in a fresh one
         event(st, "session_lost", session=sid); del st["sessions"][st["step"]]; resuming = False
