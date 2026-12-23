@@ -366,7 +366,8 @@ def session_lost(reason):
 #   FLOW_OPENCLAW_AGENT, OPENCLAW_GATEWAY_TOKEN): no process of its own (an embedded turn costs 0.5-0.75 GB; Reza 2026-12-21).
 # Env: FLOW_ENGINE, FLOW_OPENCLAW (command), FLOW_OPENCLAW_CONFIG, FLOW_MODELS (JSON: block model name -> provider/model;
 # "default" for blocks that name none), FLOW_JUDGE_URL, FLOW_JUDGE_KEY_ENV (env var holding the key, default
-# OPENROUTER_API_KEY), FLOW_JUDGE_EXTRA (JSON merged into every judge request, e.g. provider routing).
+# OPENROUTER_API_KEY), FLOW_JUDGE_EXTRA (JSON merged into every judge request, e.g. provider routing), FLOW_RETRY_WAITS
+# (seconds before each repeat of a temporarily refused call, default 5,15,45,90).
 ENGINE = os.environ.get("FLOW_ENGINE", "claude")
 OPENCLAW = shlex.split(os.environ.get("FLOW_OPENCLAW", "openclaw"))
 JUDGE_URL = os.environ.get("FLOW_JUDGE_URL", "https://openrouter.ai/api/v1/chat/completions")
@@ -398,19 +399,36 @@ def parse_json_text(txt, schema):
     except jsonschema.ValidationError as e: return None, "the answer broke the required format: %s" % e.message
     return out, None
 
-def post_chat(url, body, headers, what, t0):
+# A refusal that passes by itself is waited out here (exponential backoff), so it never costs one of the item's tries: the
+# mail runs of Dec 22 lost all three in one second to OpenRouter's "in-flight requests" 402 (Reza 2026-12-22).
+RETRY_WAITS = [float(x) for x in (os.environ.get("FLOW_RETRY_WAITS") or "5,15,45,90").split(",")]
+
+def passing(code, text, stateless):
+    """Will the same request work later? stateless: a repeat has no side effects (a judge). An agent turn is repeated only
+    when it was refused before it started, never after an error that may have come halfway through its tool calls."""
+    if code in (429, 503): return True
+    return stateless and (code in (408, 500, 502, 504, 529) or (code == 402 and "in_flight" in text))
+
+def post_chat(url, body, headers, what, t0, stateless=False):
     """POST one chat-completions request. Returns (answer text, usage, error); sets LAST_SECONDS and LAST_TOKENS."""
     import urllib.request, urllib.error
     global LAST_SECONDS, LAST_TOKENS
     if not url.startswith(("https://", "http://")): return None, {}, "%s URL must be http(s): %s" % (what, url)
     req = urllib.request.Request(url, json.dumps(body).encode(), dict({"Content-Type": "application/json"}, **headers))   # noqa: S310 (scheme checked above)
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r: d = json.loads(r.read())   # noqa: S310
-    except urllib.error.HTTPError as e:
+    d = {}
+    for wait in RETRY_WAITS + [None]:
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r: d = json.loads(r.read())   # noqa: S310
+            break
+        except urllib.error.HTTPError as e:
+            text = e.read().decode("utf-8", "replace"); again = passing(e.code, text, stateless)
+            err = "%s error %s: %s" % (what, e.code, text[:300])
+        except (OSError, ValueError) as e:
+            again = isinstance(getattr(e, "reason", None), ConnectionRefusedError)   # nobody listening: a restart
+            err = "%s unreachable: %s" % (what, e)
         LAST_SECONDS = round(time.time() - t0, 2)
-        return None, {}, "%s error %s: %s" % (what, e.code, e.read()[:300].decode("utf-8", "replace"))
-    except (OSError, ValueError) as e:
-        LAST_SECONDS = round(time.time() - t0, 2); return None, {}, "%s unreachable: %s" % (what, e)
+        if not again or wait is None: return None, {}, err
+        time.sleep(wait)
     LAST_SECONDS = round(time.time() - t0, 2)
     u = d.get("usage") or {}
     cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
@@ -461,7 +479,7 @@ def judge_call(msg, schema, session, resume, model):
                  "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}},
                 **json.loads(os.environ.get("FLOW_JUDGE_EXTRA") or "{}"))
     key = os.environ.get(os.environ.get("FLOW_JUDGE_KEY_ENV") or "OPENROUTER_API_KEY") or ""
-    txt, u, err = post_chat(JUDGE_URL, body, {"Authorization": "Bearer " + key}, "judge API", t0)
+    txt, u, err = post_chat(JUDGE_URL, body, {"Authorization": "Bearer " + key}, "judge API", t0, stateless=True)
     if err: return None, err, session, u.get("cost")
     os.makedirs(os.path.dirname(hist), exist_ok=True)
     write_json(hist, msgs + [{"role": "assistant", "content": txt}])

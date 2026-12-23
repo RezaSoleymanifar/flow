@@ -22,6 +22,8 @@ class Judge(BaseHTTPRequestHandler):
         with open(os.path.join(D, "script.json"), "r+") as f:
             fcntl.flock(f, fcntl.LOCK_EX); script = json.load(f); ans = script.pop(0) if script else {}
             f.seek(0); f.truncate(); json.dump(script, f)
+        if isinstance(ans, dict) and "__http" in ans:   # a refusal: the status and body to answer with
+            self.send_response(ans["__http"]); self.end_headers(); self.wfile.write(ans.get("body", "").encode()); return
         with open(os.path.join(D, "calls.jsonl"), "a") as log:
             log.write(json.dumps({"engine": "gateway" if self.path.startswith("/gw/") else "judge",
                                   "session_key": self.headers.get("x-openclaw-session-key"), "agent_model": self.headers.get("x-openclaw-model"),
@@ -44,7 +46,7 @@ class OpenClawEngine(Base):
         cfg = os.path.join(self.fake, "base.json")
         with open(cfg, "w") as f: json.dump(BASE_CFG, f)
         self.env.update(FLOW_ENGINE="openclaw", FLOW_OPENCLAW="%s %s" % (sys.executable, os.path.join(HERE, "fake_openclaw.py")),
-                        FLOW_OPENCLAW_CONFIG=cfg, FLOW_MODELS=json.dumps(MODELS), OPENROUTER_API_KEY="sk-test",
+                        FLOW_OPENCLAW_CONFIG=cfg, FLOW_MODELS=json.dumps(MODELS), OPENROUTER_API_KEY="sk-test", FLOW_RETRY_WAITS="0,0",
                         FLOW_JUDGE_URL="http://127.0.0.1:%d/v1/chat/completions" % self.srv.server_port,
                         FLOW_JUDGE_EXTRA=json.dumps({"provider": {"data_collection": "deny"}}))
         # draft is a tool worker on the box server narrowed to two tools; send is a pure judge
@@ -115,6 +117,25 @@ class OpenClawEngine(Base):
         self.assertEqual(g1["session_key"], g2["session_key"])                # the retry resumes the gateway's session
         self.assertIn("not sent", g2["msg"])
         self.assertEqual(os.listdir(os.path.join(self.home, "runs", ".gateway")), [])   # done: no marker left
+
+    def test_a_refusal_that_passes_is_waited_out_and_costs_no_try(self):
+        busy = {"__http": 402, "body": '{"error":{"metadata":{"reason":"in_flight_budget_exhausted"}}}'}
+        self.add(); self.script(GOOD, busy, {"__http": 429}, PASS, SENT); self.tick()
+        self.assertEqual((self.state("i1")["status"], self.events("retry")), ("done", []))
+
+    def test_an_empty_balance_is_not_repeated(self):
+        self.add(); self.script(GOOD, {"__http": 402, "body": "requires more credits"}, GOOD, PASS, SENT); self.tick()
+        self.assertEqual(self.state("i1")["status"], "done")
+        self.assertIn("requires more credits", self.events("retry")[0]["reason"])
+
+    def test_an_agent_turn_that_broke_halfway_is_not_repeated_blindly(self):
+        port = self.srv.server_port
+        self.env.update(FLOW_OPENCLAW_GATEWAY="http://127.0.0.1:%d/gw/v1/chat/completions" % port)
+        self.block("send", {"output": {"type": "object", "required": ["sent"], "properties": {"sent": {"type": "boolean"}}},
+                            "mcp": {"box": {"type": "http", "url": "ignored"}}})
+        self.add(); self.script(GOOD, PASS, {"__http": 500}, SENT); self.tick()
+        self.assertEqual(self.state("i1")["status"], "done")
+        self.assertIn("error 500", self.events("retry")[0]["reason"])   # the item's own retry decides, once
 
     def test_a_failed_check_resumes_the_same_worker_session(self):
         self.add(); self.script({"intent": "reply", "text": "hi - there"}, GOOD, PASS, SENT); self.tick()
