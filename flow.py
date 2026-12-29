@@ -122,6 +122,8 @@ def flavor(wfname, name):
     return dict(inp, flavor=name)
 
 
+def workflow_file(name): return os.path.realpath(os.path.join(HOME, "workflows", name + ".yaml"))
+
 def workflow(name):
     p = os.path.join(HOME, "workflows", name + ".yaml")
     if not os.path.exists(p): raise ConfigError("no workflow %r" % name)
@@ -307,10 +309,11 @@ def usage_of(stdout):
     return {"in": (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0),
             "cached": u.get("cache_read_input_tokens") or 0, "out": u.get("output_tokens") or 0}
 
-def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=None, mcp_tools=None, mode=None, context=None, run=None, agent=None):
-    """One headless turn on the engine FLOW_ENGINE names (claude_cli's contract, documented there)."""
+def claude(msg, schema, session, resume, tools=(), mcp=None, model=None, cwd=None, mcp_tools=None, mode=None, context=None, run=None, agent=None, workflow=None):
+    """One headless turn on the engine FLOW_ENGINE names (claude_cli's contract, documented there). workflow: the name of the
+    workflow it is for; a judge call can carry its file's path (FLOW_JUDGE_HEADERS)."""
     if ENGINE == "openclaw":   # same contract, other engine (Reza 2026-12-21: Claude ends Jan 2)
-        if not tools and not mcp: return judge_call(msg, schema, session, resume, model)
+        if not tools and not mcp: return judge_call(msg, schema, session, resume, model, workflow)
         if gateway_serves(tools, mcp): return gateway_turn(msg, schema, session, resume, model, context, run, agent)
         return openclaw_turn(msg, schema, session, resume, tools, mcp, model, cwd, mcp_tools, context, run)
     return claude_cli(msg, schema, session, resume, tools, mcp, model, cwd, mcp_tools, mode, context, run)
@@ -368,7 +371,8 @@ def session_lost(reason):
 # Env: FLOW_ENGINE, FLOW_OPENCLAW (command), FLOW_OPENCLAW_CONFIG, FLOW_MODELS (JSON: block model name -> provider/model;
 # "default" for blocks that name none), FLOW_JUDGE_URL, FLOW_JUDGE_KEY_ENV (env var holding the key, default
 # OPENROUTER_API_KEY), FLOW_JUDGE_EXTRA (JSON merged into every judge request, e.g. provider routing), FLOW_JUDGE_HEADERS (JSON
-# of HTTP headers sent with every judge request, e.g. the caller's name for a gateway that holds the key), FLOW_RETRY_WAITS
+# of HTTP headers sent with every judge request, e.g. the caller's name for a gateway that holds the key; ${FLOW_WORKFLOW} in a
+# value becomes the full path of the running workflow's file), FLOW_RETRY_WAITS
 # (seconds before each repeat of a temporarily refused call, default 5,15,45,90).
 ENGINE = os.environ.get("FLOW_ENGINE", "claude")
 OPENCLAW = shlex.split(os.environ.get("FLOW_OPENCLAW", "openclaw"))
@@ -467,7 +471,7 @@ def gateway_turn(msg, schema, session, resume, model, context, run, agent=None):
     out, reason = parse_json_text(txt, schema)
     return out, reason, session, u.get("cost")
 
-def judge_call(msg, schema, session, resume, model):
+def judge_call(msg, schema, session, resume, model, workflow=None):
     """One stateless chat-completions turn; history replayed from RUNS/.judges. Returns claude()'s 4-tuple."""
     global LAST_TOKENS; t0 = time.time(); LAST_TOKENS = {}
     hist = os.path.join(RUNS, ".judges", session + ".json")
@@ -482,7 +486,9 @@ def judge_call(msg, schema, session, resume, model):
                  "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}},
                 **json.loads(os.environ.get("FLOW_JUDGE_EXTRA") or "{}"))
     key = os.environ.get(os.environ.get("FLOW_JUDGE_KEY_ENV") or "OPENROUTER_API_KEY") or ""
-    headers = dict({"Authorization": "Bearer " + key} if key else {}, **json.loads(os.environ.get("FLOW_JUDGE_HEADERS") or "{}"))
+    path = workflow_file(workflow) if workflow else ""
+    named = {k: v.replace("${FLOW_WORKFLOW}", path) for k, v in json.loads(os.environ.get("FLOW_JUDGE_HEADERS") or "{}").items()}
+    headers = dict({"Authorization": "Bearer " + key} if key else {}, **named)
     txt, u, err = post_chat(JUDGE_URL, body, headers, "judge API", t0, stateless=True)
     if err: return None, err, session, u.get("cost")
     os.makedirs(os.path.dirname(hist), exist_ok=True)
@@ -628,7 +634,7 @@ def review(b, out, st, cwd):
            "costs a whole retry later."
            % (b["review"], compact(item), compact(answer)))
     sid = str(uuid.uuid4())    # always a fresh session: the reviewer never shares history with the worker
-    verdict, err, _, cost = claude(msg, REVIEW_SCHEMA, sid, False, model=b.get("review_model"), cwd=cwd)
+    verdict, err, _, cost = claude(msg, REVIEW_SCHEMA, sid, False, model=b.get("review_model"), cwd=cwd, workflow=st["workflow"])
     try: os.remove(os.path.join(RUNS, ".judges", sid + ".json"))   # a review never resumes; keep no copy
     except OSError: pass
     event(st, "review", session=sid, passed=bool(verdict and verdict["pass"]), cost=cost, seconds=LAST_SECONDS, tokens=LAST_TOKENS, error=err)
@@ -725,7 +731,7 @@ def run_step(wf, st):
     sid = st["sessions"].get(st["step"])
     resuming = sid is not None
     run = lambda s, r: claude(worker_msg(b, st, r), b["output"], s, r, b["tools"], b.get("mcp"), b.get("model"), cwd, b.get("mcp_tools"), b.get("permission_mode"),
-                             b.get("context"), "%s: %s" % (st["workflow"], st["step"]), b.get("agent"))
+                             b.get("context"), "%s: %s" % (st["workflow"], st["step"]), b.get("agent"), st["workflow"])
     out, reason, got, cost = run(sid or str(uuid.uuid4()), resuming)
     if resuming and session_lost(reason):   # the session file is gone: start this step over in a fresh one
         event(st, "session_lost", session=sid); del st["sessions"][st["step"]]; resuming = False
