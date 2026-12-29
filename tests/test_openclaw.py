@@ -28,7 +28,7 @@ class Judge(BaseHTTPRequestHandler):
             log.write(json.dumps({"engine": "gateway" if self.path.startswith("/gw/") else "judge",
                                   "session_key": self.headers.get("x-openclaw-session-key"), "agent_model": self.headers.get("x-openclaw-model"),
                                   "msg": body["messages"][-1]["content"], "messages": body["messages"],
-                                  "model": body["model"], "auth": self.headers.get("Authorization"),
+                                  "model": body["model"], "auth": self.headers.get("Authorization"), "caller": self.headers.get("x-caller"),
                                   "provider": body.get("provider"), "format": body.get("response_format"), "flow_run": None}) + "\n")
         out = json.dumps({"choices": [{"message": {"role": "assistant", "content": json.dumps(ans)}}],
                           "usage": {"prompt_tokens": 90, "completion_tokens": 9, "cost": 0.0001,
@@ -92,6 +92,13 @@ class OpenClawEngine(Base):
         work = self.events("work")[0]
         self.assertEqual((work["cost"], work["tokens"]), (0.002, {"in": 100, "cached": 50, "out": 10}))
         self.assertEqual(self.events("review")[0]["tokens"], {"in": 50, "cached": 40, "out": 9})
+
+    def test_judges_name_their_caller_and_need_no_key(self):
+        # a gateway that holds the key: the headers go along with every judge call, and no Authorization is made up
+        self.env.update(FLOW_JUDGE_HEADERS=json.dumps({"x-caller": "workflows"}), OPENROUTER_API_KEY="")
+        self.add(); self.script(GOOD, PASS, SENT); self.tick()
+        self.assertEqual(self.state("i1")["status"], "done")
+        self.assertEqual([(c["caller"], c["auth"]) for c in self.calls()[1:]], [("workflows", None)] * 2)
 
     def test_a_model_name_the_map_does_not_know_runs_on_the_default(self):
         self.block("draft", {"output": {"type": "object"}, "review": "Be polite.", "review_model": "claude-fable-5-2"})

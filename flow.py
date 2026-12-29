@@ -367,7 +367,8 @@ def session_lost(reason):
 #   OPENCLAW_GATEWAY_TOKEN), as the agent the block names (`agent:`): no process of its own (an embedded turn costs 0.5-0.75 GB; Reza 2026-12-21).
 # Env: FLOW_ENGINE, FLOW_OPENCLAW (command), FLOW_OPENCLAW_CONFIG, FLOW_MODELS (JSON: block model name -> provider/model;
 # "default" for blocks that name none), FLOW_JUDGE_URL, FLOW_JUDGE_KEY_ENV (env var holding the key, default
-# OPENROUTER_API_KEY), FLOW_JUDGE_EXTRA (JSON merged into every judge request, e.g. provider routing), FLOW_RETRY_WAITS
+# OPENROUTER_API_KEY), FLOW_JUDGE_EXTRA (JSON merged into every judge request, e.g. provider routing), FLOW_JUDGE_HEADERS (JSON
+# of HTTP headers sent with every judge request, e.g. the caller's name for a gateway that holds the key), FLOW_RETRY_WAITS
 # (seconds before each repeat of a temporarily refused call, default 5,15,45,90).
 ENGINE = os.environ.get("FLOW_ENGINE", "claude")
 OPENCLAW = shlex.split(os.environ.get("FLOW_OPENCLAW", "openclaw"))
@@ -481,7 +482,8 @@ def judge_call(msg, schema, session, resume, model):
                  "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}},
                 **json.loads(os.environ.get("FLOW_JUDGE_EXTRA") or "{}"))
     key = os.environ.get(os.environ.get("FLOW_JUDGE_KEY_ENV") or "OPENROUTER_API_KEY") or ""
-    txt, u, err = post_chat(JUDGE_URL, body, {"Authorization": "Bearer " + key}, "judge API", t0, stateless=True)
+    headers = dict({"Authorization": "Bearer " + key} if key else {}, **json.loads(os.environ.get("FLOW_JUDGE_HEADERS") or "{}"))
+    txt, u, err = post_chat(JUDGE_URL, body, headers, "judge API", t0, stateless=True)
     if err: return None, err, session, u.get("cost")
     os.makedirs(os.path.dirname(hist), exist_ok=True)
     write_json(hist, msgs + [{"role": "assistant", "content": txt}])
